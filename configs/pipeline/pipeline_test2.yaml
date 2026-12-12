@@ -175,6 +175,10 @@ segmenter:
     model_cfg: configs/sam2.1/sam2.1_hiera_l.yaml
     checkpoint: /home/jinyi/workspace/point-to-pose/checkpoints/sam2.1/sam2.1_hiera_large.pt
     device: cuda
+    # SAM2's precision: default | fp32 | fp16 | bf16 (pose_server --sam2-precision
+    # overrides it). default = bf16 on the main thread, fp32 on pose_server's track
+    # thread. On an RTX 20xx (no bf16 units) fp16 is ~2.6x faster than fp32.
+    precision: default
 
 tracker:
   type: tapir

@@ -11,8 +11,9 @@ prompt
 =============================================================================
 conda activate point2pose
 cd ~/workspace/point-to-pose
-python scripts/remote/pose_server.py -b tcp://0.0.0.0:5555 --trace-gpu-memory
 
+python scripts/remote/pose_server.py -b tcp://0.0.0.0:5555 --trace-gpu-memory
+python scripts/remote/pose_server.py -b tcp://0.0.0.0:5555 --sam2-precision fp16
 
 
 

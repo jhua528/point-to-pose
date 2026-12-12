@@ -44,6 +44,7 @@ import tempfile
 import shutil
 import collections
 import copy
+import dataclasses
 import functools
 import gc
 import hashlib
@@ -58,10 +59,12 @@ import traceback
 import types
 import uuid
 import warnings
+import weakref
 import pickle
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
+from concurrent.futures import wait as futures_wait
 from concurrent.futures.process import BrokenProcessPool
 
 # A mesh-fit worker (FIT_WORKERS) is this file imported again in a process of
@@ -124,6 +127,15 @@ def decode_robot_mask(meta, shape):
         print(f"[server] unusable robot mask ({exc}); proposals on the robot are fitted too",
               flush=True)
         return None
+
+
+def encode_mask(mask):
+    """A mask as decode_robot_mask() reads it: its shape and base64 of zlib
+    of its np.packbits() -- each part's in a reply where the client asks for
+    them (meta["masks"], Server.mask_replies())."""
+    mask = np.asarray(mask, dtype=bool)
+    return {"shape": list(mask.shape),
+            "bits": base64.b64encode(zlib.compress(np.packbits(mask).tobytes())).decode("ascii")}
 
 
 def anchor_from_points(points, labels, depth, K, depth_factor, radius=3):
@@ -243,8 +255,46 @@ PLANE_SUPPORT_SHARE = 0.9
 PLANE_OCCLUDER_ROUNDS = 2
 
 
+# backproject()'s last few, by the depth array they were made of (its
+# identity, held weakly) and K: a frame's every view is of one depth
+# (frame_metres()), and none of them changes it or its points.
+_backprojected = collections.OrderedDict()
+BACKPROJECT_KEPT = 8
+
+
+def frame_metres(frame):
+    """`frame`'s depth in metres, made once a frame: the same array for every
+    view of it (backproject())."""
+    kept = _frame_metres[0]
+    if kept is not None and kept[0] is frame and kept[1] is frame.depth and kept[2] == frame.depth_factor:
+        return kept[3]
+    metres = as_numpy(frame.depth) / frame.depth_factor
+    _frame_metres[0] = (frame, frame.depth, frame.depth_factor, metres)
+    return metres
+
+
+_frame_metres = [None]
+
+
 def backproject(metres, K):
-    """Camera-frame point for every pixel, and which pixels have depth."""
+    """Camera-frame point for every pixel, and which pixels have depth: made
+    once for each depth array and K (_backprojected), not to be changed."""
+    K = np.asarray(K, np.float64)
+    key, k_bytes = id(metres), K.tobytes()
+    hit = _backprojected.get(key)
+    if hit is not None and hit[0]() is metres and hit[1] == k_bytes:
+        return hit[2]
+    made = _backproject(metres, K)
+    try:
+        _backprojected[key] = (weakref.ref(metres), k_bytes, made)
+        while len(_backprojected) > BACKPROJECT_KEPT:
+            _backprojected.popitem(last=False)
+    except TypeError:
+        pass
+    return made
+
+
+def _backproject(metres, K):
     h, w = metres.shape
     v, u = np.mgrid[0:h, 0:w]
     valid = np.isfinite(metres) & (metres > 0)
@@ -275,6 +325,26 @@ def depth_gap_share(K=None, cam=None):
     and be one surface (MODEL_DEPTH_GAP_DEG): tan(it) / f, f from K, else
     from `cam` (every pixel's camera-frame point: x/z steps 1/f a column),
     else MODEL_DEPTH_GAP_SHARE."""
+    if K is None and cam is not None:
+        hit = _gap_shares.get(id(cam))
+        if hit is not None and hit[0]() is cam:
+            return hit[1]
+        share = _depth_gap_share(None, cam)
+        try:
+            _gap_shares[id(cam)] = (weakref.ref(cam), share)
+            while len(_gap_shares) > BACKPROJECT_KEPT:
+                _gap_shares.popitem(last=False)
+        except TypeError:
+            pass
+        return share
+    return _depth_gap_share(K, cam)
+
+
+# depth_gap_share()'s of the last few `cam`s, by identity (backproject()'s).
+_gap_shares = collections.OrderedDict()
+
+
+def _depth_gap_share(K=None, cam=None):
     inv_f = None
     if K is not None:
         inv_f = 1.0 / float(K[0, 0])
@@ -306,15 +376,24 @@ def image_noise(depth, mask, lags=(1,)):
     sigma -- its robust spread (scaled median absolute deviation) over
     sqrt(6), the largest over `lags` (noise that runs over a few pixels shows
     at the longer ones, on a flat region), with the depth's step's own,
-    1/sqrt(12) of it (depth_quantum()); None with too few."""
-    d = np.where(mask & np.isfinite(depth) & (depth > 0), depth, np.nan)
+    1/sqrt(12) of it (depth_quantum()); None with too few. Made on the
+    rows and columns `mask` has depth in only: every difference with a
+    pixel off them is NaN and left out, and the rest come in the same order,
+    so it is the same as made on the whole image, in a fraction of the time."""
+    region = mask & np.isfinite(depth) & (depth > 0)
+    rows, cols = np.flatnonzero(region.any(1)), np.flatnonzero(region.any(0))
+    if not len(rows):
+        return None
+    box = slice(rows[0], rows[-1] + 1), slice(cols[0], cols[-1] + 1)
+    shape = depth.shape                          # the whole image's, as the lags are judged by
+    d = np.where(region[box], depth[box], np.nan)
     # In inverse depth: a plane's is linear in the pixel's coordinates, so a
     # slanted support's second differences are nothing at any lag (its depth's
     # are not, under perspective); back to metres by the middle pixel's z^2.
     w = 1.0 / d
     best = None
     for lag in lags:
-        if 2 * lag >= min(d.shape):
+        if 2 * lag >= min(shape):
             continue
         second = np.concatenate([((w[:, :-2 * lag] - 2 * w[:, lag:-lag] + w[:, 2 * lag:]) * d[:, lag:-lag] ** 2).ravel(),
                                  ((w[:-2 * lag, :] - 2 * w[lag:-lag, :] + w[2 * lag:, :]) * d[lag:-lag, :] ** 2).ravel()])
@@ -325,7 +404,7 @@ def image_noise(depth, mask, lags=(1,)):
         best = sigma if best is None else max(best, sigma)
     if best is None:
         return None
-    step = depth_quantum(depth, mask)
+    step = depth_quantum(depth[box], mask[box])
     return float(np.sqrt(best ** 2 + step ** 2 / 12.0))
 
 
@@ -337,13 +416,29 @@ def noise_tol(depth, region, lags=(1, 2)):
     return None if sigma is None else max(TOL_SIGMAS * sigma, SUPPORT_CUT_FLOOR_M)
 
 
+def grown_square(mask, radius):
+    """`mask` grown by `radius` pixels every way (a square kernel): dilated
+    on the box round it, `radius` wider, and nothing beyond, where the
+    whole image's dilation has nothing either -- the same, in a fraction
+    of the time."""
+    rows, cols = np.flatnonzero(mask.any(1)), np.flatnonzero(mask.any(0))
+    out = np.zeros(mask.shape, bool)
+    if not len(rows):
+        return out
+    h, w = mask.shape
+    box = (slice(max(rows[0] - radius, 0), min(rows[-1] + radius + 1, h)),
+           slice(max(cols[0] - radius, 0), min(cols[-1] + radius + 1, w)))
+    kernel = np.ones((2 * radius + 1, 2 * radius + 1), np.uint8)
+    out[box] = cv2.dilate(mask[box].astype(np.uint8), kernel) > 0
+    return out
+
+
 def plane_ring(mask):
     """The ring round `mask` its support is fitted on (PLANE_RING_PX)."""
     inner, outer = (image_px(n, mask.shape) for n in PLANE_RING_PX)
 
     def grown(radius):
-        kernel = np.ones((2 * radius + 1, 2 * radius + 1), np.uint8)
-        return cv2.dilate(mask.astype(np.uint8), kernel) > 0
+        return grown_square(mask, radius)
 
     return grown(outer) & ~grown(inner)
 
@@ -390,8 +485,7 @@ def support_plane(mask, cam, valid, rng, tol):
     the camera; None when the ring holds no clear plane. A plane the mask lies
     behind is an occluder, not the support (PLANE_SUPPORT_SHARE)."""
     def grown(radius):
-        kernel = np.ones((2 * radius + 1, 2 * radius + 1), np.uint8)
-        return cv2.dilate(mask.astype(np.uint8), kernel) > 0
+        return grown_square(mask, radius)
 
     inner, outer = (image_px(n, mask.shape) for n in PLANE_RING_PX)
     pts = cam[grown(outer) & ~grown(inner) & valid]
@@ -413,8 +507,7 @@ def depth_noise(mask, cam, plane, tol):
     `plane` of support_plane()'s ring, of its points within PLANE_TOLS of
     `tol` of the plane -- so a cluttered ring does not count -- or None with too few."""
     def grown(radius):
-        kernel = np.ones((2 * radius + 1, 2 * radius + 1), np.uint8)
-        return cv2.dilate(mask.astype(np.uint8), kernel) > 0
+        return grown_square(mask, radius)
 
     inner, outer = (image_px(n, mask.shape) for n in PLANE_RING_PX)
     pts = cam[grown(outer) & ~grown(inner) & (cam[..., 2] > 0)]
@@ -426,20 +519,91 @@ def depth_noise(mask, cam, plane, tol):
     return float(1.4826 * np.median(np.abs(r - np.median(r))))
 
 
+# _plane_counts(): hypotheses counted in one product at a time, and how far
+# (metres) that product's distances may lie from (pts - a) @ n's. They differ
+# by rounding only, ~1e-15 m at the depths a camera sees; a point this close
+# to the limit is counted again as one hypothesis at a time counts it.
+PLANE_COUNT_CHUNK = 64
+PLANE_COUNT_SLACK_M = 1e-9
+
+
+def frontend_gate(metres, region, K):
+    """The front end's gate (PoseServer.frontend_gates()) from an object's
+    pixels `region`; None with too few."""
+    z = metres[region & np.isfinite(metres) & (metres > 0)]
+    if len(z) < MIN_BOX_POINTS:
+        return None
+    sigma = image_noise(metres, region) or 0.0
+    across = TRACK_ERROR_PX * float(np.median(z)) / float(K[0, 0])
+    return TOL_SIGMAS * float(np.hypot(sigma, across))
+
+
+def surface_views_of(masks, depth, depth_factor, K, skip, frame_id):
+    """PoseServer.surface_views()'s work on each object's mask (None where it
+    could not be made), `skip` those not looked at: ({index: points},
+    [(index, gate)]). Pure: made on a thread while the meshes are checked."""
+    metres = as_numpy(depth) / depth_factor
+    rng = np.random.default_rng(frame_id)
+    points_of, gates = {}, []
+    for index, mask in enumerate(masks):
+        try:
+            if skip[index] or mask is None:
+                continue
+            view = observe(mask, metres, K, rng)
+            if view is None:
+                continue
+            cam, _, keep, _, _ = view
+            try:
+                gates.append((index, frontend_gate(metres, keep, K)))
+            except Exception:
+                pass
+            points = cam[keep]
+            points_of[index] = points[rng.permutation(len(points))[:SURFACE_PIXELS]]
+        except Exception:
+            continue
+    return points_of, gates
+
+
+def _plane_counts(pts, normals, anchors, limit):
+    """Per hypothesis (normal n, point a), how many of `pts` lie within
+    `limit` of its plane: int(np.sum(np.abs((pts - a) @ n) < limit)) for each,
+    exactly, in a fraction of the time. The distances come from one matrix
+    product per PLANE_COUNT_CHUNK hypotheses (pts @ n - a @ n); a hypothesis
+    with any point within PLANE_COUNT_SLACK_M of `limit` there is counted
+    again one at a time, so rounding never changes a count."""
+    normals, anchors = np.asarray(normals, np.float64), np.asarray(anchors, np.float64)
+    counts = np.empty(len(normals), np.int64)
+    sure, unsure = limit - PLANE_COUNT_SLACK_M, limit + PLANE_COUNT_SLACK_M
+    for lo in range(0, len(normals), PLANE_COUNT_CHUNK):
+        N, A = normals[lo:lo + PLANE_COUNT_CHUNK], anchors[lo:lo + PLANE_COUNT_CHUNK]
+        r = pts @ N.T
+        r -= np.einsum("ij,ij->i", A, N)
+        np.abs(r, out=r)
+        counts[lo:lo + len(N)] = np.count_nonzero(r < sure, axis=0)
+        near = np.count_nonzero(r < unsure, axis=0) != counts[lo:lo + len(N)]
+        for j in np.flatnonzero(near):
+            counts[lo + j] = int(np.sum(np.abs((pts - A[j]) @ N[j]) < limit))
+    return [int(c) for c in counts]
+
+
 def _ring_plane(pts, rng, tol):
     """support_plane()'s RANSAC on the ring's points: (normal, point), the
     normal facing away from the camera, or None."""
     if len(pts) < MIN_BOX_POINTS:
         return None
+    # The hypotheses drawn first, in the order one at a time drew them, and
+    # made and counted at once (_plane_counts()): the same normals (the cross
+    # product is elementwise, each norm taken as before) and the same counts,
+    # so the same plane.
+    picks = pts[np.array([rng.choice(len(pts), 3, replace=False) for _ in range(PLANE_RANSAC_ITERS)])]
+    anchors = picks[:, 0]
+    crossed = np.cross(picks[:, 1] - anchors, picks[:, 2] - anchors)
+    norms = np.array([np.linalg.norm(n) for n in crossed])
+    made = norms >= 1e-12
+    normals, anchors = list(crossed[made] / norms[made, None]), list(anchors[made])
     best_count, best = 0, None
-    for _ in range(PLANE_RANSAC_ITERS):
-        a, b, c = pts[rng.choice(len(pts), 3, replace=False)]
-        n = np.cross(b - a, c - a)
-        norm = np.linalg.norm(n)
-        if norm < 1e-12:
-            continue
-        n /= norm
-        count = int(np.sum(np.abs((pts - a) @ n) < PLANE_TOLS * tol))
+    counts = _plane_counts(pts, normals, anchors, PLANE_TOLS * tol) if normals else []
+    for count, n, a in zip(counts, normals, anchors):
         if count > best_count:
             best_count, best = count, (n, a)
     if best is None or best_count < PLANE_MIN_INLIERS * len(pts):
@@ -527,7 +691,9 @@ def observe(mask, metres, K, rng=None):
     if plane is not None:
         tol = view_tol(metres[mask], K, depth_noise(mask, cam, plane, tol))
         n, p = plane
-        in_front = mask & ((cam - p) @ n < -PLANE_TOLS * tol)
+        # On the mask's pixels only, as many and each as made on them all.
+        in_front = np.zeros_like(mask)
+        in_front[mask] = (cam[mask] - p) @ n < -PLANE_TOLS * tol
         if in_front.sum() >= max(MIN_BOX_POINTS, FLAT_KEEP_FRACTION * mask.sum()):
             keep, note = in_front, "support surface removed"
         else:
@@ -1315,6 +1481,26 @@ SMOOTH_FULL_DEG = 3.0
 # allowance, for what holds it. A client that says nothing is answered as
 # before, when the frame is done.
 SERVER_REPLY_SHARE = 0.5
+# Where the client says it pipelines (track meta "pipeline", pose_client's
+# default): a frame is stepped on the GPU (SAM2, TAPIR; the track thread)
+# while the frame before it has its meshes checked on the CPU (track_cpu),
+# rather than one after the other -- the two took ~0.55 s and ~0.45 s of
+# each frame with two parts (2026-12-12). Frame f is stepped once frame
+# f - PIPELINE_TRACK is done, with the front end's gates of the frames up to
+# it set (frontend_gates()): 2, the gates a frame later than one after the
+# other; 1 is one after the other, each frame as it was; 0 never pipelines.
+# Each reply is then the newest frame done, an earlier request's
+# ("request_id"); see answer_pipelined().
+PIPELINE_TRACK = 2
+# Each kept fit's check (check_carried_mesh()) searched in a worker process
+# (carried_check_of()), the parts' side by side on their own GILs, while
+# this frame's surface views are made here (surface_views()); CHECK_WORKERS
+# of them. As threads of this process they took turns at the GIL: two
+# parts' checks 280 -> 248 ms; in workers ~100 ms each, beside each other
+# (2026-12-12). Four workers were no faster on two parts: they slow each
+# other's memory-bound numpy work.
+CHECK_IN_WORKER = True
+CHECK_WORKERS = 2
 
 # GPU memory still allocated after a release is held by something an earlier
 # session left behind. A fresh process frees all but 8-16 MiB, through inits,
@@ -1975,10 +2161,14 @@ def connected_depth_foreground(mask, depth, cam=None, through=None, tol=None, an
     if tol is None and cam is not None:
         tol = max(noise_tol(depth, region, (1,)) or 0.0, cam_pixel_tol(cam, region))
     count = int(region.sum())
-    indices = np.full(mask.shape, -1, dtype=np.int32)
-    indices[region] = np.arange(count)
+    # The links on the box round the region: no pixel off it is linked, and
+    # its pixels are numbered and linked in the same order as on the whole image.
+    rows, cols = np.flatnonzero(region.any(1)), np.flatnonzero(region.any(0))
+    box = (slice(rows[0], rows[-1] + 1), slice(cols[0], cols[-1] + 1)) if count else np.s_[:, :]
+    indices = np.full(region[box].shape, -1, dtype=np.int32)
+    indices[region[box]] = np.arange(count)
     sources, targets = [], []
-    for a, b, linked in surface_links(region, depth, tol, gap_share):
+    for a, b, linked in surface_links(region[box], depth[box], tol, gap_share):
         sources.append(indices[a][linked])
         targets.append(indices[b][linked])
     sources, targets = np.concatenate(sources), np.concatenate(targets)
@@ -2142,8 +2332,7 @@ class _ModelFit:
         self.located = located
         self.model, self.K, self.cam = model, K, cam
         self.depth = cam[..., 2]
-        kernel = np.ones((2 * image_px(MODEL_MASK_GROW_PX, mask.shape) + 1,) * 2, np.uint8)
-        self.grown = cv2.dilate(mask.astype(np.uint8), kernel) > 0
+        self.grown = grown_square(mask, image_px(MODEL_MASK_GROW_PX, mask.shape))
         self.mask = mask
         self.plane = None
         ring_tol = max(noise_tol(self.depth, plane_ring(mask) & (self.depth > 0)) or 0.0,
@@ -2640,6 +2829,8 @@ class _ModelFit:
             return 0
         self.obs = self.obs[~drop]
         self.obs_tree = cKDTree(self.obs)
+        # Terms made on the points before are of other points (correct_carried_pose()'s `known`).
+        self.obs_version = getattr(self, "obs_version", 0) + 1
         self.observation_note += f", {int(drop.sum())} spilt past its edge dropped"
         return int(drop.sum())
 
@@ -2777,9 +2968,10 @@ class _ModelFit:
                 t = centre - R @ (self.linear(scale) @ self.model.box[:3, 3])
         return R, t, scale
 
-    def icp(self, scale, R, t, rounds, mesh_n, obs_n, radius):
+    def icp(self, scale, R, t, rounds, mesh_n, obs_n, radius, first=None):
+        """`first`: terms() of (scale, R, t, mesh_n, obs_n), where made already."""
         for i in range(rounds):
-            terms = self.terms(scale, R, t, mesh_n, obs_n)
+            terms = first if i == 0 and first is not None else self.terms(scale, R, t, mesh_n, obs_n)
             if terms is None:
                 return R, t, None
             R, t, _ = self.step(R, t, terms, max(self.tol, radius * 0.75 ** i))
@@ -3602,6 +3794,44 @@ def start_fit_pool(workers):
     return workers
 
 
+_check_pool = None
+
+
+def start_check_pool(workers=CHECK_WORKERS):
+    """The workers kept fits are checked in (CHECK_IN_WORKER), started now,
+    as the fit workers are (start_fit_pool())."""
+    global _check_pool, FIT_SHIP_DIR
+    if not CHECK_IN_WORKER or _check_pool is not None or workers < 1:
+        return
+    if FIT_SHIP_DIR is None:
+        base = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
+        FIT_SHIP_DIR = tempfile.mkdtemp(prefix=f"pose_server_fits_{os.getpid()}_", dir=base)
+        atexit.register(shutil.rmtree, FIT_SHIP_DIR, True)
+    env = {FIT_WORKER_ENV: "1", "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1",
+           "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
+    saved = {k: os.environ.get(k) for k in env}
+    try:
+        os.environ.update(env)
+        pool = ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"),
+                                   initializer=_fit_worker_init, initargs=(os.getpid(),))
+        ready = [pool.submit(_fit_worker_ready) for _ in range(workers)]
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    try:
+        for f in ready:
+            f.result(timeout=FIT_POOL_START_S)
+    except Exception as exc:
+        print(f"[server] check workers not started ({type(exc).__name__}: {exc}); checking here", flush=True)
+        pool.shutdown(wait=False, cancel_futures=True)
+        return
+    _check_pool = pool
+    print(f"[server] {workers} check workers started", flush=True)
+
+
 def stop_fit_pool():
     global _fit_pool, _fit_pool_workers, FIT_WORKERS
     with _fit_pool_lock:
@@ -3932,11 +4162,13 @@ def carried_view(model, mask, metres, K, through=None, anchors=None):
 BASELINE = False
 
 
-def correct_carried_pose(fit, model, pose, scale=None):
+def correct_carried_pose(fit, model, pose, scale=None, known=None):
     """The carried mesh pose corrected on this frame's view `fit`
     (carried_view()), and its cost there; `pose` itself where the correction
     gains less than MODEL_CORRECT_MIN_GAIN. See MODEL_CORRECT_ROUNDS.
-    `scale`: along the mesh's box axes, the fit's where None."""
+    `scale`: along the mesh's box axes, the fit's where None. `known`, a
+    list: (the pose returned, its terms(), the fit's obs_version) added to it,
+    for carried_fit_rejection() not to make them again."""
     scale = fitted_axis_scale(model) if scale is None else scale
     start = fit.terms(scale, pose[:3, :3], pose[:3, 3], *MODEL_CHECK_POINTS)
     if start is None:
@@ -3944,11 +4176,15 @@ def correct_carried_pose(fit, model, pose, scale=None):
     if BASELINE:
         return pose, float(start["cost"])
     R, t, terms = fit.icp(scale, pose[:3, :3], pose[:3, 3], MODEL_CORRECT_ROUNDS,
-                          *MODEL_CHECK_POINTS, MODEL_CORRECT_RADIUS_TOLS * fit.tol)
+                          *MODEL_CHECK_POINTS, MODEL_CORRECT_RADIUS_TOLS * fit.tol, first=start)
     if terms is None or start["cost"] - terms["cost"] < MODEL_CORRECT_MIN_GAIN:
+        if known is not None:
+            known.append((pose, start, getattr(fit, "obs_version", 0)))
         return pose, float(start["cost"])
     out = np.eye(4)
     out[:3, :3], out[:3, 3] = R, t
+    if known is not None:
+        known.append((out, terms, getattr(fit, "obs_version", 0)))
     return out, float(terms["cost"])
 
 
@@ -4000,7 +4236,104 @@ def correction_size(model, pose, corrected):
     return float(move), float(turn)
 
 
-def carried_fit_rejection(model, pose, mask, metres, K, through=None, fit=None, scale=None, anchors=None):
+# carried_axial_of()'s report where model.carried_axial is left as it is.
+_AXIAL_KEPT = "kept"
+
+
+def carried_axial_of(model, fit, pose, mask, metres, K):
+    """PoseServer.carried_axial()'s pose, and what model.carried_axial is to
+    be (_AXIAL_KEPT: left as it is)."""
+    scale = fitted_axis_scale(model)
+    # Round as the mesh is, whatever the fit stretched it to across its length.
+    if round_axis(model, 1.0) != int(np.argmax(scale * model.extent)):
+        return pose, None
+    R, t = pose[:3, :3], pose[:3, 3]
+    terms = fit.terms(scale, R, t, *MODEL_CHECK_POINTS)
+    if terms is None:
+        return pose, _AXIAL_KEPT
+    quality = ("fit" if not model_pose_rejection(terms)
+               else "coarse" if not model_pose_rejection(terms, coarse=True) else None)
+    _, _, t2, _, report = fit.axial(terms, R, t, scale, quality)
+    slid = pose.copy()
+    slid[:3, 3] = t2
+    if report["slid_m"] and carried_fit_rejection(model, slid, mask, metres, K, fit=fit):
+        report["slid_m"] = 0.0
+        slid = pose
+    return slid, report
+
+
+def carried_check_of(model, mask, depth, depth_factor, K, through, anchors, carried, start, still, holding,
+                     baseline):
+    """PoseServer.check_carried_mesh()'s search for a part kept on its part
+    (CHECK_IN_WORKER): its corrected pose, whether held where last seen,
+    and, kept on the part, its axial slide; {"why": ...} where the carried
+    fit is off the part, the rest then made in the server, as before. Pure:
+    the same as made there."""
+    global BASELINE
+    BASELINE = baseline
+    metres = as_numpy(depth) / depth_factor
+    fit = carried_view(model, mask, metres, K, through, anchors)
+    if fit is None:
+        return {"fit": False}
+    pose, held_here, known = start, False, []
+    pose, cost = correct_carried_pose(fit, model, start, known=known)
+    move, turn = correction_size(model, carried, pose)
+    if move > correct_max_m(model) or turn > MODEL_CORRECT_MAX_DEG:
+        tracked, tracked_cost = correct_carried_pose(fit, model, carried, known=known)
+        if not cost < tracked_cost - MODEL_CORRECT_MIN_GAIN:
+            pose, cost = tracked, tracked_cost
+    if still is not None:
+        last = still @ model.fitted_pose
+        move, turn = correction_size(model, pose, last)
+        if move > correct_max_m(model) or turn > MODEL_CORRECT_MAX_DEG or holding:
+            held, held_cost = correct_carried_pose(fit, model, last, known=known)
+            better = (held_cost <= cost + MODEL_CORRECT_MIN_GAIN if holding
+                      else held_cost < cost - MODEL_CORRECT_MIN_GAIN)
+            if better and not carried_fit_rejection(model, held, mask, metres, K, fit=fit, known=known):
+                pose, cost, held_here = held, held_cost, True
+    why = carried_fit_rejection(model, pose, mask, metres, K, fit=fit, known=known)
+    if why:
+        return {"fit": True, "why": why}
+    slid, report = carried_axial_of(model, fit, pose, mask, metres, K)
+    return {"fit": True, "why": "", "pose": pose, "held_here": held_here, "slid": slid, "axial": report}
+
+
+def _model_parts(model):
+    """(light attributes, heavy ones) of an ObjectModel (FIT_SHIP_MIN_BYTES)."""
+    light, heavy = {}, {}
+    for k, v in model.__dict__.items():
+        if k != "_check_ship":
+            (heavy if _heavy(v) else light)[k] = v
+    return light, heavy
+
+
+def _model_token(model, heavy):
+    """The token of `model`'s heavy attributes in FIT_SHIP_DIR (_ship_token())."""
+    holder = types.SimpleNamespace()
+    holder.__dict__.update(model.__dict__.get("_check_ship", {}))
+    token = _ship_token(holder, {("model", k): v for k, v in heavy.items()})
+    model.__dict__["_check_ship"] = {k: v for k, v in holder.__dict__.items() if k.startswith("_ship")}
+    return token
+
+
+def _check_worker_run(ship_dir, token, light, args):
+    heavy = _worker_shipped.get(token)
+    if heavy is None:
+        with open(os.path.join(ship_dir, token), "rb") as fh:
+            heavy = pickle.load(fh)
+        _worker_shipped[token] = heavy
+        while len(_worker_shipped) > FIT_SHIP_KEPT:
+            _worker_shipped.popitem(last=False)
+    else:
+        _worker_shipped.move_to_end(token)
+    model = object.__new__(ObjectModel)
+    model.__dict__.update({name: value for (_, name), value in heavy.items()})
+    model.__dict__.update(light)
+    return carried_check_of(model, *args)
+
+
+def carried_fit_rejection(model, pose, mask, metres, K, through=None, fit=None, scale=None, anchors=None,
+                          known=None):
     """Why the fitted mesh, at `pose` in this frame's camera (its fit carried
     here by the tracked motion), no longer lies on what the camera sees of
     the part; "" where it does, or where the view shows too little to say.
@@ -4016,8 +4349,13 @@ def carried_fit_rejection(model, pose, mask, metres, K, through=None, fit=None, 
         fit = carried_view(model, mask, metres, K, through, anchors)
     if fit is None:
         return ""
-    terms = fit.terms(fitted_axis_scale(model) if scale is None else scale, pose[:3, :3], pose[:3, 3],
-                      *MODEL_CHECK_POINTS)
+    # Made already where correct_carried_pose() gave this pose (`known`), at
+    # the fit's scale, on the same observed points.
+    terms = next((made for posed, made, version in (known or ()) if posed is pose and scale is None
+                  and version == getattr(fit, "obs_version", 0)), None)
+    if terms is None:
+        terms = fit.terms(fitted_axis_scale(model) if scale is None else scale, pose[:3, :3], pose[:3, 3],
+                          *MODEL_CHECK_POINTS)
     if terms is None:
         return "no mesh point in view"
     failed = []
@@ -4389,12 +4727,8 @@ class Binding:
         part may be judged at rest on the support (no robot on it). Whether
         the frame was looked at."""
         living = self.living()
-        if len(living) < 2:
+        if len(living) < 2 or self.looked_at(pose):
             return False
-        if self.last_view is not None:
-            move, turn = correction_size(self.model, self.last_view, pose)
-            if move <= correct_max_m(self.model) and turn <= MODEL_CORRECT_MAX_DEG:
-                return False                   # the view looked at already
         self.last_view = pose
         margins, verdicts, placed, poses = {}, {}, {}, {}
         for k in living:
@@ -4418,6 +4752,14 @@ class Binding:
                 self.unstable[k] += 1
         self.frames += 1
         return True
+
+    def looked_at(self, pose):
+        """Whether the view at `pose` is the one looked at already: within a
+        refinement's move of it (correct_max_m())."""
+        if self.last_view is None:
+            return False
+        move, turn = correction_size(self.model, self.last_view, pose)
+        return move <= correct_max_m(self.model) and turn <= MODEL_CORRECT_MAX_DEG
 
     def feature_groups(self, P_j, P_k, tree_k=None):
         """Way round j's features against k, each posed on this frame (P_j,
@@ -5364,6 +5706,75 @@ def side_by_side(calls, most=None):
         return list(pool.map(made, calls))
 
 
+# The parts' per-frame checks made at once, each on a thread of its own
+# (parts_side_by_side()): check_carried_meshes()'s. Each part's check reads and
+# writes its own state only, and draws from random generators of its own, so
+# each is what it is alone, and in the same order of the log.
+CARRIED_SIDE_BY_SIDE = 4
+_parts_pool = None
+_parts_pool_lock = threading.Lock()
+
+
+class _ThreadLog:
+    """sys.stdout while parts_side_by_side() runs: what a part's thread
+    prints is kept, and printed after, in the parts' order; the other
+    threads' goes through."""
+
+    def __init__(self, out):
+        self.out, self.kept = out, {}
+
+    def write(self, text):
+        kept = self.kept.get(threading.get_ident())
+        if kept is None:
+            return self.out.write(text)
+        kept.append(text)
+        return len(text)
+
+    def flush(self):
+        if threading.get_ident() not in self.kept:
+            self.out.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.out, name)
+
+
+def parts_side_by_side(calls, most=None):
+    """Each of `calls` (no-argument callables, one per part) made at once,
+    up to `most` (CARRIED_SIDE_BY_SIDE) at a time, on threads of a pool kept
+    for it: (result, exception or None, seconds) of each, in order, as
+    side_by_side() gives. What each prints is printed once all are done,
+    in their order, as one after another would print it."""
+    global _parts_pool
+    most = most or CARRIED_SIDE_BY_SIDE
+    if len(calls) < 2 or most < 2:
+        return [made for call in calls for made in side_by_side([call])]
+    with _parts_pool_lock:
+        if _parts_pool is None:
+            _parts_pool = ThreadPoolExecutor(max_workers=most, thread_name_prefix="parts_side_by_side")
+    log = _ThreadLog(sys.stdout)
+
+    def made(call):
+        kept = log.kept[threading.get_ident()] = []
+        started = time.time()
+        try:
+            return call(), None, time.time() - started, kept
+        except Exception as exc:
+            return None, exc, time.time() - started, kept
+        finally:
+            log.kept.pop(threading.get_ident(), None)
+
+    sys.stdout = log
+    try:
+        done = list(_parts_pool.map(made, calls))
+    finally:
+        sys.stdout = log.out
+    for *_, kept in done:
+        if kept:
+            log.out.write("".join(kept))
+    log.out.flush()
+    return [out[:3] for out in done]
+
+
 def _digest(*items):
     """A hash of `items` by content: arrays (dtype, shape, values), and
     tuples, lists, numbers, strings and None in them."""
@@ -5558,8 +5969,84 @@ def box_in_camera(motion, box0, extent, K, image_shape):
     }
 
 
+_surface_thread = None
+
+_beside = None
+_beside_stream = None
+
+
+def track_beside_segment(frontend):
+    """Have `frontend`'s step track the frame's points (TAPIR) on a thread
+    and a CUDA stream of its own while SAM2 segments it: neither reads the
+    other's output, and the GPU runs both at once. The step ~370 -> ~300 ms
+    with two parts, the same bits (2026-12-12)."""
+    global _beside, _beside_stream
+    if _beside is None:
+        _beside = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tapir", initializer=no_grad_thread)
+    step, track_once = frontend.step, frontend.tracker.track_once
+    # One stream for the server's life: cuBLAS keeps a workspace (8 MiB)
+    # for each stream it has run on, never freed, so a stream made for each
+    # session held 8 MiB more of the GPU after every init.
+    if _beside_stream is None and torch.cuda.is_available():
+        _beside_stream = torch.cuda.Stream()
+    stream = _beside_stream
+
+    def tracked(frame):
+        if stream is None:
+            return track_once(frame)
+        stream.wait_stream(torch.cuda.default_stream())
+        with torch.cuda.stream(stream):
+            out = track_once(frame)
+        return out
+
+    def stepped(frame, track_table, objects):
+        job = _beside.submit(tracked, frame)
+        frontend.tracker.track_once = lambda f: job.result()
+        try:
+            return step(frame, track_table, objects)
+        finally:
+            frontend.tracker.track_once = track_once
+            job.result()
+            if stream is not None:
+                torch.cuda.default_stream().wait_stream(stream)
+
+    frontend.step = stepped
+
+
+def sam2_prepare_on_gpu(predictor):
+    """SAM2's tracked frames (its track()) prepared on the GPU: resized on
+    the CPU as before, then sent as bytes, a quarter of the float32 image,
+    and divided by 255 (in float64), cast and normalised there -- each the
+    same IEEE operation on the same values as on the CPU, so the same bits.
+    The CPU's 12 MB float image, made and sent, took ~35 ms of each step."""
+    if predictor is None or getattr(predictor, "_gpu_prep", None) is not None:
+        return
+    original_prep, original_track = predictor.perpare_data, predictor.track
+    device = next(predictor.parameters()).device
+    predictor._gpu_prep = False
+
+    def prep(img, image_size=1024, img_mean=(0.485, 0.456, 0.406), img_std=(0.229, 0.224, 0.225)):
+        if not predictor._gpu_prep or not isinstance(img, np.ndarray) or device.type != "cuda":
+            return original_prep(img, image_size, img_mean, img_std)
+        height, width = img.shape[:2]
+        sized = torch.from_numpy(np.ascontiguousarray(cv2.resize(img, (image_size, image_size)))).to(device)
+        out = (sized.double() / 255.0).permute(2, 0, 1).float()
+        out -= torch.tensor(img_mean, dtype=torch.float32, device=device)[:, None, None]
+        out /= torch.tensor(img_std, dtype=torch.float32, device=device)[:, None, None]
+        return out, width, height
+
+    def track(img):
+        predictor._gpu_prep = True
+        try:
+            return original_track(img)
+        finally:
+            predictor._gpu_prep = False
+
+    predictor.perpare_data, predictor.track = prep, track
+
+
 class PoseServer:
-    def __init__(self, cfg_path, bind, archive=None, trace_gpu=False):
+    def __init__(self, cfg_path, bind, archive=None, trace_gpu=False, sam2_precision=None):
         # Where each live GPU block was allocated, kept by torch (GPU_HELD_WARN_MIB).
         self.trace_gpu = bool(trace_gpu) and self.start_gpu_trace()
         self.gpu_after_init = None
@@ -5569,6 +6056,8 @@ class PoseServer:
         self.bindings = []
         self.pending_binds = {}
         self.cfg = OmegaConf.load(cfg_path)
+        if sam2_precision is not None:
+            self.cfg.segmenter.params.precision = sam2_precision
         if self.cfg.pipeline.type != "modular":
             raise ValueError(f"expected modular pipeline, got {self.cfg.pipeline.type}")
         self.cfg.pipeline.params.save_pose = False
@@ -5690,6 +6179,8 @@ class PoseServer:
         self.log_gpu_memory("after release")
         self.report_gpu_held("after release")
         self.pipeline = ModularPipeline(self.cfg)
+        sam2_prepare_on_gpu(getattr(getattr(self.pipeline.frontend, "segmenter", None), "predictor", None))
+        track_beside_segment(self.pipeline.frontend)
         self.log_gpu_memory("after build")
         self.bindings, self.pending_binds = [], {}
         self.surfaces = []
@@ -5899,7 +6390,7 @@ class PoseServer:
         to the tracker's reference before propagating to newer frames.
         """
         now = time.monotonic()
-        tracking_lost = [bool(getattr(obj, "lost", False)) for obj in self.pipeline.objects]
+        tracking_lost = self.objects_lost(frame)
         job = getattr(self, "mesh_fit_job", None)
         if job is not None:
             future, index, session, capture_inverse, fitted_on = job
@@ -5996,7 +6487,7 @@ class PoseServer:
             if not np.isfinite(frame.depth_factor) or frame.depth_factor <= 0:
                 raise ValueError("invalid current depth factor")
             mask = self.without_robot(without_others(masks[index] > 0, index, regions)).copy()
-            metres = as_numpy(frame.depth) / frame.depth_factor
+            metres = frame_metres(frame)
             if np.count_nonzero(mask & np.isfinite(metres) & (metres > 0)) < MIN_BOX_POINTS:
                 raise ValueError("insufficient current mask/depth pixels")
             motion = np.asarray(motions[index], dtype=float)
@@ -6032,9 +6523,9 @@ class PoseServer:
         if not models:
             return None
         try:
-            metres = as_numpy(frame.depth) / frame.depth_factor
+            metres = frame_metres(frame)
             K = np.asarray(frame.intrinsics, dtype=np.float64)
-            lost = [bool(getattr(obj, "lost", False)) for obj in self.pipeline.objects]
+            lost = self.objects_lost(frame)
         except Exception:
             return None
         out = []
@@ -6081,138 +6572,175 @@ class PoseServer:
                 masks = masks[:, 0]
             if masks.shape != (len(models), h, w):
                 return motions
-            metres = as_numpy(frame.depth) / frame.depth_factor
+            metres = frame_metres(frame)
             K = np.asarray(frame.intrinsics, dtype=np.float64)
-            lost = [bool(getattr(obj, "lost", False)) for obj in self.pipeline.objects]
+            lost = self.objects_lost(frame)
         except Exception:
             return motions
         fails = getattr(self, "model_check_fails", None)
         if fails is None or len(fails) != len(models):
             fails = self.model_check_fails = [0] * len(models)
         self.object_state(len(models))
-        for index, model in enumerate(models):
-            if model is not None and model.fitted_pose is not None and lost[index]:
-                self.lost_where_held(index, model, metres, K, frame.id)
-            elif hasattr(self, "lost_said"):
-                self.lost_said.discard(index)
-            if model is None or model.fitted_pose is None or lost[index]:
-                fails[index] = 0
-                corrections[index] = None
-                continue
-            try:
-                motion = motions[index]
-                if motion.shape != (4, 4) or not np.isfinite(motion).all():
-                    continue
-                carried = motion @ model.fitted_pose
-                fit_id = getattr(model, "fitted_id", None)
-                kept = corrections[index]
-                start = carried @ kept[1] if kept is not None and kept[0] == fit_id else carried
-                mask = self.without_robot(without_others(np.asarray(masks[index]) > 0, index, regions))
-                fit = carried_view(model, mask, metres, K, others_region(index, regions),
-                                   self.frame_anchor(index, frame, motion))
-                pose, held_here = start, False
-                if fit is not None:
-                    pose, cost = correct_carried_pose(fit, model, start)
-                    move, turn = correction_size(model, carried, pose)
-                    if move > correct_max_m(model) or turn > MODEL_CORRECT_MAX_DEG:
-                        tracked, tracked_cost = correct_carried_pose(fit, model, carried)
-                        if not cost < tracked_cost - MODEL_CORRECT_MIN_GAIN:
-                            pose, cost = tracked, tracked_cost
-                    # Where the motion and where it was last seen disagree by
-                    # more than the correction moves it, the cheaper (MODEL_CHECK_FAILS).
-                    still = self.still_motions[index]
-                    if still is not None:
-                        last = still @ model.fitted_pose
-                        move, turn = correction_size(model, pose, last)
-                        if (move > correct_max_m(model) or turn > MODEL_CORRECT_MAX_DEG
-                                or self.holding[index]):
-                            held, held_cost = correct_carried_pose(fit, model, last)
-                            # Held, the motion must fit better to carry it again.
-                            better = (held_cost <= cost + MODEL_CORRECT_MIN_GAIN if self.holding[index]
-                                      else held_cost < cost - MODEL_CORRECT_MIN_GAIN)
-                            if better and not carried_fit_rejection(model, held, mask, metres, K, fit=fit):
-                                pose, cost, held_here = held, held_cost, True
+        # Made here, not by the parts' checks, which run side by side.
+        if getattr(self, "lost_said", None) is None:
+            self.lost_said = set()
+        if not hasattr(self, "last_fitted"):
+            self.last_fitted = {}
+        checks = [functools.partial(self.check_carried_mesh, index, model, motions, frame, regions, masks,
+                                    metres, K, lost, fails, withheld, corrections)
+                  for index, model in enumerate(models)]
+        for _, exc, _ in parts_side_by_side(checks):
+            if exc is not None:
+                raise exc
+        return motions
+
+    def check_carried_mesh(self, index, model, motions, frame, regions, masks, metres, K, lost, fails, withheld,
+                           corrections):
+        """check_carried_meshes() for object `index`: its own entries of the
+        lists, the server's per-object state and `motions` changed, and those
+        only, so the parts can be checked side by side (CARRIED_SIDE_BY_SIDE)."""
+        if model is not None and model.fitted_pose is not None and lost[index]:
+            self.lost_where_held(index, model, metres, K, frame.id)
+        elif hasattr(self, "lost_said"):
+            self.lost_said.discard(index)
+        if model is None or model.fitted_pose is None or lost[index]:
+            fails[index] = 0
+            corrections[index] = None
+            return
+        try:
+            motion = motions[index]
+            if motion.shape != (4, 4) or not np.isfinite(motion).all():
+                return
+            carried = motion @ model.fitted_pose
+            fit_id = getattr(model, "fitted_id", None)
+            kept = corrections[index]
+            start = carried @ kept[1] if kept is not None and kept[0] == fit_id else carried
+            mask = self.without_robot(without_others(np.asarray(masks[index]) > 0, index, regions))
+            through, anchors = others_region(index, regions), self.frame_anchor(index, frame, motion)
+            found = None
+            if CHECK_IN_WORKER and _check_pool is not None:
+                # The search in a worker of its own (carried_check_of()); off
+                # the part, made here again with all that follows from it.
+                try:
+                    light, heavy = _model_parts(model)
+                    token = _model_token(model, heavy)
+                    found = _check_pool.submit(_check_worker_run, FIT_SHIP_DIR, token, light, (
+                        mask, frame.depth, frame.depth_factor, K, through, anchors, carried, start,
+                        self.still_motions[index], bool(self.holding[index]), BASELINE)).result()
+                except Exception as exc:
+                    print(f"[server] object {index}: its check in a worker failed ({type(exc).__name__}: "
+                          f"{exc}); made here", flush=True)
+                    model.__dict__.pop("_check_ship", None)      # shipped again next time
+                    found = None
+            if found is not None and found["fit"] and not found["why"]:
+                pose, held_here = found["pose"], found["held_here"]
                 corrections[index] = (fit_id, np.linalg.inv(carried) @ pose)
-                why = carried_fit_rejection(model, pose, mask, metres, K, fit=fit) if fit is not None else ""
-                if held_here and not why and not self.holding[index]:
+                if held_here and not self.holding[index]:
                     print(f"[server] object {index}: its tracked motion moved it where it was not on frame "
                           f"{frame.id}; held where it was last seen on the part", flush=True)
-                if why:
-                    # Off the part where its motion carries it: where it was
-                    # last on the part, or set down (MODEL_CHECK_FAILS).
-                    found = self.held_or_set_down(index, model, fit, mask, metres, K)
-                    if found is not None:
-                        label, pose = found
-                        if not self.holding[index]:
-                            print(f"[server] object {index}: the tracked motion carried its fit off the part "
-                                  f"on frame {frame.id} ({why}); held {label}", flush=True)
-                        self.holding[index], why = True, ""
-                        corrections[index] = (fit_id, np.linalg.inv(carried) @ pose)
-                elif held_here:
+                if held_here:
                     self.holding[index] = True
                 elif self.holding[index]:
                     print(f"[server] object {index}: carried by its tracked motion again from frame {frame.id}",
                           flush=True)
                     self.holding[index] = False
-                if why:
-                    # Off the part: another way round in doubt may lie on it (Binding).
-                    turned = self.other_way_on(index, model, fit, pose, mask, metres, K, why)
-                    if turned is not None:
-                        pose, why = turned, ""
-                        carried = motion @ model.fitted_pose
-                        corrections[index] = (model.fitted_id, np.linalg.inv(carried) @ pose)
-                if not why and fit is not None:
-                    pose = self.carried_axial(model, fit, pose, mask, metres, K)
-                    corrections[index] = (model.fitted_id, np.linalg.inv(motion @ model.fitted_pose) @ pose)
-                if why:
-                    corrections[index] = None
-                else:
-                    motions[index] = pose @ np.linalg.inv(model.fitted_pose)
-                    self.still_motions[index] = motions[index].copy()
-            except Exception:
-                traceback.print_exc()
-                continue
-            if why and not fails[index]:
-                print(f"[server] object {index}: mesh pose withheld from frame {frame.id}: "
-                      f"the carried fit is off the part ({why})", flush=True)
-            fails[index] = fails[index] + 1 if why else 0
-            withheld[index] = bool(why)
-            if fails[index] >= MODEL_CHECK_FAILS:
+                pose = found["slid"]
+                if found["axial"] != _AXIAL_KEPT:          # a string, unpickled: not the same object
+                    model.carried_axial = found["axial"]
+                corrections[index] = (model.fitted_id, np.linalg.inv(motion @ model.fitted_pose) @ pose)
+                motions[index] = pose @ np.linalg.inv(model.fitted_pose)
+                self.still_motions[index] = motions[index].copy()
+                why = ""
                 fails[index] = 0
-                if not hasattr(self, "last_fitted"):
-                    self.last_fitted = {}
-                self.last_fitted[index] = self.fitted_models[index]
-                self.fitted_models[index] = None
-                self.still_motions[index] = None
-                self.model_retry_after[index] = time.monotonic()
-                self.model_errors[index] = (f"the carried mesh pose no longer fits the view ({why}); "
-                                            "fitting it again")
-                print(f"[server] object {index}: {self.model_errors[index]}", flush=True)
-        return motions
+                withheld[index] = False
+                return
+            fit = (None if found is not None and not found["fit"] else
+                   carried_view(model, mask, metres, K, through, anchors))
+            pose, held_here = start, False
+            if fit is not None:
+                pose, cost = correct_carried_pose(fit, model, start)
+                move, turn = correction_size(model, carried, pose)
+                if move > correct_max_m(model) or turn > MODEL_CORRECT_MAX_DEG:
+                    tracked, tracked_cost = correct_carried_pose(fit, model, carried)
+                    if not cost < tracked_cost - MODEL_CORRECT_MIN_GAIN:
+                        pose, cost = tracked, tracked_cost
+                # Where the motion and where it was last seen disagree by
+                # more than the correction moves it, the cheaper (MODEL_CHECK_FAILS).
+                still = self.still_motions[index]
+                if still is not None:
+                    last = still @ model.fitted_pose
+                    move, turn = correction_size(model, pose, last)
+                    if (move > correct_max_m(model) or turn > MODEL_CORRECT_MAX_DEG
+                            or self.holding[index]):
+                        held, held_cost = correct_carried_pose(fit, model, last)
+                        # Held, the motion must fit better to carry it again.
+                        better = (held_cost <= cost + MODEL_CORRECT_MIN_GAIN if self.holding[index]
+                                  else held_cost < cost - MODEL_CORRECT_MIN_GAIN)
+                        if better and not carried_fit_rejection(model, held, mask, metres, K, fit=fit):
+                            pose, cost, held_here = held, held_cost, True
+            corrections[index] = (fit_id, np.linalg.inv(carried) @ pose)
+            why = carried_fit_rejection(model, pose, mask, metres, K, fit=fit) if fit is not None else ""
+            if held_here and not why and not self.holding[index]:
+                print(f"[server] object {index}: its tracked motion moved it where it was not on frame "
+                      f"{frame.id}; held where it was last seen on the part", flush=True)
+            if why:
+                # Off the part where its motion carries it: where it was
+                # last on the part, or set down (MODEL_CHECK_FAILS).
+                found = self.held_or_set_down(index, model, fit, mask, metres, K)
+                if found is not None:
+                    label, pose = found
+                    if not self.holding[index]:
+                        print(f"[server] object {index}: the tracked motion carried its fit off the part "
+                              f"on frame {frame.id} ({why}); held {label}", flush=True)
+                    self.holding[index], why = True, ""
+                    corrections[index] = (fit_id, np.linalg.inv(carried) @ pose)
+            elif held_here:
+                self.holding[index] = True
+            elif self.holding[index]:
+                print(f"[server] object {index}: carried by its tracked motion again from frame {frame.id}",
+                      flush=True)
+                self.holding[index] = False
+            if why:
+                # Off the part: another way round in doubt may lie on it (Binding).
+                turned = self.other_way_on(index, model, fit, pose, mask, metres, K, why)
+                if turned is not None:
+                    pose, why = turned, ""
+                    carried = motion @ model.fitted_pose
+                    corrections[index] = (model.fitted_id, np.linalg.inv(carried) @ pose)
+            if not why and fit is not None:
+                pose = self.carried_axial(model, fit, pose, mask, metres, K)
+                corrections[index] = (model.fitted_id, np.linalg.inv(motion @ model.fitted_pose) @ pose)
+            if why:
+                corrections[index] = None
+            else:
+                motions[index] = pose @ np.linalg.inv(model.fitted_pose)
+                self.still_motions[index] = motions[index].copy()
+        except Exception:
+            traceback.print_exc()
+            return
+        if why and not fails[index]:
+            print(f"[server] object {index}: mesh pose withheld from frame {frame.id}: "
+                  f"the carried fit is off the part ({why})", flush=True)
+        fails[index] = fails[index] + 1 if why else 0
+        withheld[index] = bool(why)
+        if fails[index] >= MODEL_CHECK_FAILS:
+            fails[index] = 0
+            self.last_fitted[index] = self.fitted_models[index]
+            self.fitted_models[index] = None
+            self.still_motions[index] = None
+            self.model_retry_after[index] = time.monotonic()
+            self.model_errors[index] = (f"the carried mesh pose no longer fits the view ({why}); "
+                                        "fitting it again")
+            print(f"[server] object {index}: {self.model_errors[index]}", flush=True)
 
     def carried_axial(self, model, fit, pose, mask, metres, K):
         """For a part round about its long box axis, the carried pose slid
         along its length onto the one end this frame's view shows, where it
         stays on the part; what the view tells of its ends kept for the reply
         (model.carried_axial). Other parts as they are. See _ModelFit.axial()."""
-        scale = fitted_axis_scale(model)
-        # Round as the mesh is, whatever the fit stretched it to across its length.
-        if round_axis(model, 1.0) != int(np.argmax(scale * model.extent)):
-            model.carried_axial = None
-            return pose
-        R, t = pose[:3, :3], pose[:3, 3]
-        terms = fit.terms(scale, R, t, *MODEL_CHECK_POINTS)
-        if terms is None:
-            return pose
-        quality = ("fit" if not model_pose_rejection(terms)
-                   else "coarse" if not model_pose_rejection(terms, coarse=True) else None)
-        _, _, t2, _, report = fit.axial(terms, R, t, scale, quality)
-        slid = pose.copy()
-        slid[:3, 3] = t2
-        if report["slid_m"] and carried_fit_rejection(model, slid, mask, metres, K, fit=fit):
-            report["slid_m"] = 0.0
-            slid = pose
-        model.carried_axial = report
+        slid, report = carried_axial_of(model, fit, pose, mask, metres, K)
+        if report is not _AXIAL_KEPT:
+            model.carried_axial = report
         return slid
 
     def lost_where_held(self, index, model, metres, K, frame_id):
@@ -6279,7 +6807,7 @@ class PoseServer:
         tracked = masks.ndim == 3 and masks.shape[1:] == (h, w) and index < len(masks)
         if not tracked and prior is None:
             return None
-        metres = as_numpy(frame.depth) / frame.depth_factor
+        metres = frame_metres(frame)
         K = np.asarray(frame.intrinsics, dtype=np.float64)
         mask = (self.without_robot(without_others(np.asarray(masks[index]) > 0, index, regions)) if tracked
                 else np.zeros((h, w), bool))
@@ -6590,9 +7118,9 @@ class PoseServer:
                 masks = masks[:, 0]
             if masks.shape != (len(models), h, w):
                 observe = False
-            metres = as_numpy(frame.depth) / frame.depth_factor
+            metres = frame_metres(frame)
             K = np.asarray(frame.intrinsics, dtype=np.float64)
-            lost = [bool(getattr(obj, "lost", False)) for obj in self.pipeline.objects]
+            lost = self.objects_lost(frame)
         except Exception:
             return
         withheld = getattr(self, "model_withheld", None) or [False] * len(models)
@@ -6621,7 +7149,9 @@ class PoseServer:
                                  "ignored")
                 motion = np.asarray(motions[index], dtype=np.float64)
                 if (observe and len(binding.living()) > 1 and index < len(lost) and not lost[index]
-                        and not withheld[index] and np.isfinite(motion).all()):
+                        and not withheld[index] and np.isfinite(motion).all()
+                        and not binding.looked_at(motion @ model.fitted_pose)):
+                    # (Binding.observe() would not look at it again: its view not made.)
                     mask = self.without_robot(without_others(np.asarray(masks[index]) > 0, index, regions))
                     fit = carried_view(model, mask, metres, K, others_region(index, regions),
                                        self.frame_anchor(index, frame, motion))
@@ -6814,53 +7344,144 @@ class PoseServer:
             except Exception:
                 traceback.print_exc()
 
-    def frontend_gates(self, index, metres, region, K):
+    def frontend_gates(self, index, metres, region, K, frame_id=None, gate=None):
         """Set object `index`'s front-end gates from its pixels `region` on
-        this frame (see TRACK_ERROR_PX)."""
+        this frame (see TRACK_ERROR_PX). While frames are pipelined
+        (deferred_gates), kept with `frame_id` instead, and set before the
+        frame PIPELINE_TRACK says (apply_deferred_gates()). `gate`: as
+        frontend_gate() made it, where made already."""
         try:
             obj = self.pipeline.objects[index]
-            z = metres[region & np.isfinite(metres) & (metres > 0)]
-            if len(z) < MIN_BOX_POINTS:
+            if gate is None:
+                gate = frontend_gate(metres, region, K)
+            if gate is None:
                 return
-            sigma = image_noise(metres, region) or 0.0
-            across = TRACK_ERROR_PX * float(np.median(z)) / float(K[0, 0])
-            gate = TOL_SIGMAS * float(np.hypot(sigma, across))
+            deferred = getattr(self, "deferred_gates", None)
+            if deferred is not None and frame_id is not None:
+                deferred.append((frame_id, obj, gate))
+                return
             obj.reg_residual_thres = gate
             obj.map_growth_max_mean_residual = gate
             obj.pending_obj_spread_thres = gate
         except Exception:
             pass
 
-    def record_surfaces(self, motions, frame, regions=None):
-        """Add this frame's view of each tracked object to its SurfaceMemory."""
+    def apply_deferred_gates(self, upto=None):
+        """Set the gates frontend_gates() kept of the frames up to `upto`
+        (all of them with None), in the order they were made."""
+        deferred = getattr(self, "deferred_gates", None)
+        if not deferred:
+            return
+        while deferred and (upto is None or deferred[0][0] <= upto):
+            _, obj, gate = deferred.pop(0)
+            obj.reg_residual_thres = gate
+            obj.map_growth_max_mean_residual = gate
+            obj.pending_obj_spread_thres = gate
+
+    def objects_lost(self, frame):
+        """Each tracked object's lost flag as the pipeline left it after
+        stepping `frame`: as kept then (stepped_lost) where later frames
+        have been stepped since (PIPELINE_TRACK), else as it is now."""
+        kept = (getattr(self, "stepped_lost", None) or {}).get(getattr(frame, "id", None))
+        if kept is not None:
+            return list(kept)
+        return [bool(getattr(obj, "lost", False)) for obj in self.pipeline.objects]
+
+    def surface_inputs(self, motions, frame, regions=None, robot=None):
+        """surface_views()'s inputs: (usable, the arguments of
+        surface_views_of()), or None for none. `robot`: the robot's pixels
+        on the frame (track_robot)."""
         try:
             h, w = frame.depth.shape
             masks = as_numpy(getattr(frame, "mask", None))
             if masks.shape == (len(self.surfaces), 1, h, w):
                 masks = masks[:, 0]
             if masks.shape != (len(self.surfaces), h, w):
-                return
-            metres = as_numpy(frame.depth) / frame.depth_factor
+                return None
             K = np.asarray(frame.intrinsics, dtype=np.float64)
-            lost = [bool(getattr(obj, "lost", False)) for obj in self.pipeline.objects]
+            lost = self.objects_lost(frame)
         except Exception:
-            return
-        rng = np.random.default_rng(frame.id)
-        for index, memory in enumerate(self.surfaces):
+            return None
+        usable, skip, mine = [], [], []
+        for index in range(len(self.surfaces)):
             try:
                 motion = np.asarray(motions[index], dtype=np.float64)
-                if lost[index] or motion.shape != (4, 4) or not np.isfinite(motion).all():
-                    continue
-                view = observe(self.without_robot(without_others(np.asarray(masks[index]) > 0, index, regions)),
-                               metres, K, rng)
-                if view is None:
-                    continue
-                cam, _, keep, _, _ = view
-                self.frontend_gates(index, metres, keep, K)
-                points = cam[keep]
-                points = points[rng.permutation(len(points))[:SURFACE_PIXELS]]
-                back = np.linalg.inv(motion)
-                memory.add(points @ back[:3, :3].T + back[:3, 3], frame.id, camera=back[:3, 3])
+                usable.append(bool(motion.shape == (4, 4) and np.isfinite(motion).all()))
+            except Exception:
+                usable.append(False)
+            try:
+                skip.append(bool(lost[index]) or not usable[index])
+            except Exception:
+                skip.append(True)
+            try:
+                mask = without_others(np.asarray(masks[index]) > 0, index, regions)
+                mine.append(None if skip[-1] else
+                            mask if robot is None or robot.shape != mask.shape else mask & ~robot)
+            except Exception:
+                mine.append(None)
+        return usable, (mine, frame.depth, frame.depth_factor, K, skip, frame.id)
+
+    def surface_views(self, motions, frame, regions=None, here=False):
+        """record_surfaces()'s views of this frame, each object's points and
+        the front end's gates from them (frontend_gates()): begun on a thread
+        of their own (_surface_thread) before the frame's meshes are checked,
+        while the checks wait for their workers (CHECK_IN_WORKER) -- the same
+        as made after them, for nothing the checks change is read here but
+        whether each motion is usable, kept (`usable`) for record_surfaces()
+        to make them again where a check changed it. With `here`, made now.
+        {"usable": [bool], "points": {index: points}} (or "job", the
+        thread's), or None for none."""
+        made = self.surface_inputs(motions, frame, regions, getattr(self, "track_robot", None))
+        if made is None:
+            return None
+        usable, args = made
+        views = {"usable": usable}
+        if not here:
+            global _surface_thread
+            if _surface_thread is None:
+                _surface_thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="surface_views")
+            try:
+                views["job"] = _surface_thread.submit(surface_views_of, *args)
+                return views
+            except Exception:
+                pass
+        views["points"], gates = surface_views_of(*args)
+        for index, gate in gates:
+            self.frontend_gates(index, None, None, None, frame.id, gate=gate)
+        return views
+
+    def record_surfaces(self, motions, frame, regions=None, views=None):
+        """Add this frame's view of each tracked object to its SurfaceMemory:
+        `views` as surface_views() made them, before the checks, else made
+        now; those made again where a check changed a motion's usability."""
+        usable = []
+        for index in range(len(self.surfaces)):
+            try:
+                motion = np.asarray(motions[index], dtype=np.float64)
+                usable.append(bool(motion.shape == (4, 4) and np.isfinite(motion).all()))
+            except Exception:
+                usable.append(False)
+        if views is not None and "job" in views:
+            try:
+                views["points"], gates = views["job"].result()
+            except Exception as exc:
+                print(f"[server] frame {frame.id}: its surfaces' views failed ({type(exc).__name__}: {exc}); "
+                      "made again", flush=True)
+                views = None
+            else:
+                if views["usable"] == usable:
+                    for index, gate in gates:
+                        self.frontend_gates(index, None, None, None, frame.id, gate=gate)
+        if views is not None and views["usable"] != usable:
+            views = None                 # a check changed a motion's usability
+        if views is None:
+            views = self.surface_views(motions, frame, regions, here=True)
+        if views is None:
+            return
+        for index, points in views["points"].items():
+            try:
+                back = np.linalg.inv(np.asarray(motions[index], dtype=np.float64))
+                self.surfaces[index].add(points @ back[:3, :3].T + back[:3, 3], frame.id, camera=back[:3, 3])
             except Exception:
                 continue
 
@@ -7663,7 +8284,7 @@ class PoseServer:
             return
         try:
             h, w = frame.depth.shape
-            metres = as_numpy(frame.depth) / frame.depth_factor
+            metres = frame_metres(frame)
             K = np.asarray(frame.intrinsics, dtype=np.float64)
             masks = as_numpy(getattr(frame, "mask", None))
             if masks.ndim == 4:
@@ -7750,10 +8371,16 @@ class PoseServer:
         return out
 
     def handle_track(self, meta, parts):
+        return self.finish_track(meta, *self.step_track(meta, parts))
+
+    def step_track(self, meta, parts, frame_id=None):
+        """A track request's frame, decoded, and the pipeline stepped on it
+        (the GPU's part of handle_track()): (frame, motions). `frame_id`: the
+        frame's id where it is not the next (answer_pipelined())."""
         if self.pipeline is None or self.anchors is None:
             raise RuntimeError("pipeline not initialized; send an 'init' request first")
         frame = Frame(
-            id=self.frame_id,
+            id=self.frame_id if frame_id is None else frame_id,
             rgb=decode_rgb(parts[0]),
             depth=decode_depth(parts[1], meta).astype(np.float32),
             intrinsics=np.asarray(meta["K"], dtype=np.float64).reshape(3, 3),
@@ -7761,10 +8388,20 @@ class PoseServer:
             timestamp=meta.get("timestamp", time.time()),
         )
         motions = np.asarray(self.pipeline.step(frame), dtype=np.float64)
+        return frame, motions
+
+    def finish_track(self, meta, frame, motions):
+        """The rest of handle_track(), on `frame` as step_track() stepped it:
+        the mesh poses checked and corrected on it, the bindings, retries and
+        surfaces; (poses, frame, motions). Reads the pipeline's state of that
+        frame only (objects_lost()) and changes nothing of it but the front
+        end's gates (frontend_gates()), so it may run while the next frame
+        is stepped (PIPELINE_TRACK)."""
         # The robot's pixels on this frame, where the client sends them: a
         # gripper on or by a part is in that part's tracked mask.
         self.track_robot = decode_robot_mask(meta, frame.depth.shape)
         regions = self.carried_regions(motions, frame)
+        views = self.surface_views(motions, frame, regions) if frame.id % SURFACE_EVERY == 0 else None
         motions = self.check_carried_meshes(motions, frame, regions)
         # The robot's poses of parts it set down (MODEL_CHECK_FAILS).
         self.take_priors(meta, frame.id)
@@ -7778,20 +8415,40 @@ class PoseServer:
             except (KeyError, TypeError, ValueError, AttributeError):
                 print(f"[server] unusable bind {bind!r}", flush=True)
         self.update_bindings(motions, frame, regions, self.track_robot,
-                             observe=self.frame_id % BINDING_EVERY == 0)
+                             observe=frame.id % BINDING_EVERY == 0)
         self.retry_pending_meshes(motions, frame, regions)
         # A refit taken on this frame has its binding, the old one's ways round
         # carried, before this frame's reply: else that reply has no doubts.
         self.update_bindings(motions, frame, regions, self.track_robot, observe=False)
         self.follow_obstacles(frame, regions)
-        if self.frame_id % SURFACE_EVERY == 0:
-            self.record_surfaces(motions, frame, regions)
-        self.frame_id += 1
+        if frame.id % SURFACE_EVERY == 0:
+            self.record_surfaces(motions, frame, regions, views)
+        self.frame_id = frame.id + 1
         boxes = self.boxes or []
         sizes = [float(np.linalg.norm(b[1])) if b is not None and np.all(np.isfinite(b[1])) else None
                  for b in boxes]
         motions = self.smoother(motions, sizes)
         return motions @ self.anchors, frame, motions
+
+    def mask_replies(self, frame, lost):
+        """Per object, its tracked pixels on `frame` less the robot's
+        (without_robot()), encoded (encode_mask()); None for one lost, and
+        for all where the frame has no masks of the objects' number and the
+        depth's size."""
+        count = len(lost)
+        try:
+            h, w = frame.depth.shape[:2]
+            raw = getattr(frame, "mask", None)
+            masks = None if raw is None else as_numpy(raw)
+            if masks is not None and masks.shape == (count, 1, h, w):
+                masks = masks[:, 0]
+            if masks is None or masks.shape != (count, h, w):
+                return [None] * count
+            return [None if gone else encode_mask(self.without_robot(np.asarray(mask) > 0))
+                    for mask, gone in zip(masks, lost)]
+        except Exception as exc:
+            print(f"[server] no masks sent ({type(exc).__name__}: {exc})", flush=True)
+            return [None] * count
 
     def without_robot(self, mask):
         """`mask` less the robot's pixels on this frame (handle_track()), where
@@ -7857,7 +8514,12 @@ class PoseServer:
         else:
             poses, frame, motions = self.handle_track(meta, parts)
             self.trace_gpu_frame(frame.id)
-        lost = [bool(getattr(o, "lost", False)) for o in self.pipeline.objects]
+        return self.reply_for(cmd, meta, frame, poses, motions, t0)
+
+    def reply_for(self, cmd, meta, frame, poses, motions, t0):
+        """frame_reply()'s reply, its frame worked on: `poses` and `motions`
+        as handle_init() or finish_track() gave them."""
+        lost = self.objects_lost(frame)
         bboxes = self.bboxes(motions, frame)
         lost = self.recognition_lost(lost, bboxes)
         # A part found in the hand where the robot holds it (HOLD_PRIOR_SOURCE)
@@ -7885,12 +8547,18 @@ class PoseServer:
                 "baseline": BASELINE}
                if cmd == "init" else {}),
         }
+        if meta.get("masks"):
+            # Each part's pixels on this frame, where the client asks for them
+            # (pose_client --publish-masks): what the depth there is of.
+            reply["masks"] = self.mask_replies(frame, lost)
         self.last_reply = reply
         return reply
 
     def settle_track(self):
-        """Wait for a frame still worked on (SERVER_REPLY_SHARE) before
-        anything else touches the pipeline."""
+        """Wait for a frame still worked on (SERVER_REPLY_SHARE), and the
+        pipelined ones (PIPELINE_TRACK), before anything else touches the
+        pipeline."""
+        self.settle_pipeline()
         job = getattr(self, "track_job", None)
         self.track_job = None
         if job is None:
@@ -7905,6 +8573,10 @@ class PoseServer:
         meta["timeout_ms"], stale where its frame is not done by then or an
         earlier one still is; without it, when the frame is done."""
         allowance = meta.get("timeout_ms")
+        if allowance is not None and meta.get("pipeline") and PIPELINE_TRACK:
+            return self.answer_pipelined(meta, parts, t0, float(allowance) / 1000.0)
+        # A client that does not pipeline: the pipelined frames done first.
+        self.settle_pipeline()
         if allowance is None:
             self.settle_track()
             return self.frame_reply("track", meta, parts, t0)
@@ -7931,6 +8603,137 @@ class PoseServer:
             return self.stale_reply(job, allowance, t0)
         self.track_job = None
         return reply
+
+    def answer_pipelined(self, meta, parts, t0, allowance):
+        """A track request's reply where the client pipelines (meta
+        "pipeline", PIPELINE_TRACK): its frame stepped on the GPU (the
+        track thread) while the frame before has its meshes checked
+        (track_cpu); the reply that of the newest frame done since the last
+        reply, whichever request's it was ("request_id": that request's
+        meta["request_id"]), else the last one marked "stale". "accepted":
+        whether this request's frame is worked on -- not while the GPU is on
+        an earlier one; its meta (priors, binds, the robot) then goes with it.
+        Answered once a frame is done, or the GPU is free for the next, or
+        SERVER_REPLY_SHARE of the allowance has passed."""
+        # A frame of a client that did not pipeline, still worked on.
+        job = getattr(self, "track_job", None)
+        if job is not None:
+            self.track_job = None
+            try:
+                job["future"].result()
+            except Exception:
+                traceback.print_exc()
+        pipe = getattr(self, "pipe", None)
+        if pipe is None:
+            pipe = self.pipe = {"cond": threading.Condition(), "gpu": None, "gpu_frame": None,
+                                "cpu": {}, "done": collections.deque(), "next": self.frame_id}
+            self.deferred_gates = []
+            self.stepped_lost = {}
+        for name, prefix in (("track_executor", "track"), ("track_cpu_executor", "track_cpu")):
+            if getattr(self, name, None) is None:
+                setattr(self, name, ThreadPoolExecutor(max_workers=1, thread_name_prefix=prefix,
+                                                       initializer=no_grad_thread))
+        cond = pipe["cond"]
+        accepted = False
+        with cond:
+            gpu = pipe["gpu"]
+            if gpu is None or gpu.done():
+                if gpu is not None and gpu.exception() is not None:
+                    print(f"[server] frame {pipe['gpu_frame']} failed on the GPU: "
+                          f"{type(gpu.exception()).__name__}: {gpu.exception()}", flush=True)
+                fid = pipe["next"]
+                pipe["next"] += 1
+                pipe["gpu_frame"] = fid
+                pipe["gpu"] = gpu = self.track_executor.submit(self.pipelined_step, meta, parts, t0, fid)
+                gpu.add_done_callback(lambda _: self._pipe_notify(pipe))
+                accepted = True
+            deadline = time.time() + SERVER_REPLY_SHARE * allowance
+            while not pipe["done"] and not gpu.done():
+                left = deadline - time.time()
+                if left <= 0:
+                    break
+                cond.wait(left)
+            done = list(pipe["done"])
+            pipe["done"].clear()
+        if done:
+            if len(done) > 1:
+                print(f"[server] frames {[r.get('frame_id') for r in done[:-1]]} done but not replied with; "
+                      f"frame {done[-1].get('frame_id')}'s sent", flush=True)
+            reply = dict(done[-1])
+        else:
+            reply = dict(getattr(self, "last_reply", None) or {"ok": False, "error": "no frame replied to yet"})
+            reply["stale"] = {"busy_s": round(time.time() - t0, 1), "working_on": pipe["gpu_frame"],
+                              "why": "no frame done since the last reply; this is the last frame's reply"}
+            reply["latency_ms"] = round((time.time() - t0) * 1000, 1)
+        reply["accepted"] = accepted
+        reply["pipelined"] = True
+        return reply
+
+    def _pipe_notify(self, pipe):
+        with pipe["cond"]:
+            pipe["cond"].notify_all()
+
+    def pipelined_step(self, meta, parts, t0, fid):
+        """answer_pipelined()'s GPU part of frame `fid`, on the track thread:
+        once frame fid - PIPELINE_TRACK is done and its gates set, the
+        pipeline stepped on it, what the frame's mesh checks read of the
+        pipeline kept (its masks, objects_lost()), and the rest
+        (pipelined_finish()) queued on track_cpu."""
+        self.track_thread = threading.get_ident()
+        pipe = self.pipe
+        before = pipe["cpu"].get(fid - PIPELINE_TRACK)
+        if before is not None:
+            futures_wait([before])
+        self.apply_deferred_gates(fid - PIPELINE_TRACK)
+        frame, motions = self.step_track(meta, parts, frame_id=fid)
+        self.stepped_lost[fid] = [bool(getattr(obj, "lost", False)) for obj in self.pipeline.objects]
+        if getattr(frame, "mask", None) is not None:
+            # On the GPU, read by track_cpu while the next frame is stepped:
+            # each read would wait for that frame's GPU work.
+            frame = dataclasses.replace(frame, mask=as_numpy(frame.mask))
+        pipe["cpu"][fid] = self.track_cpu_executor.submit(self.pipelined_finish, meta, frame, motions, t0)
+        for old in [k for k in pipe["cpu"] if k < fid - 2 * PIPELINE_TRACK]:
+            pipe["cpu"].pop(old, None)
+            self.stepped_lost.pop(old, None)
+        return fid
+
+    def pipelined_finish(self, meta, frame, motions, t0):
+        """answer_pipelined()'s CPU part of `frame`, on track_cpu: the reply."""
+        pipe = self.pipe
+        try:
+            poses, frame, motions = self.finish_track(meta, frame, motions)
+            self.trace_gpu_frame(frame.id)
+            reply = self.reply_for("track", meta, frame, poses, motions, t0)
+            reply["request_id"] = meta.get("request_id")
+        except Exception:
+            print(f"[server] frame {frame.id} failed after its step:", flush=True)
+            traceback.print_exc()
+            raise
+        with pipe["cond"]:
+            pipe["done"].append(reply)
+            pipe["cond"].notify_all()
+        return reply
+
+    def settle_pipeline(self):
+        """Wait for the pipelined frames (PIPELINE_TRACK), set the gates they
+        kept, and leave pipelining until a client asks for it again."""
+        pipe = getattr(self, "pipe", None)
+        if pipe is None:
+            return
+        # The GPU's frame first: it queues its CPU part.
+        for futures in (lambda: [pipe["gpu"]], lambda: list(pipe["cpu"].values())):
+            for future in futures():
+                if future is None:
+                    continue
+                try:
+                    future.result()
+                except Exception:
+                    pass
+        self.pipe = None
+        if self.pipeline is not None:
+            self.apply_deferred_gates()
+        self.deferred_gates = None
+        self.stepped_lost = None
 
     def stale_reply(self, job, allowance, t0):
         """The last frame's reply, marked stale (SERVER_REPLY_SHARE): "stale":
@@ -8005,14 +8808,24 @@ if __name__ == "__main__":
     ap.add_argument("--fit-workers", type=int, default=FIT_WORKERS_DEFAULT,
                     help="processes the mesh pose search's starts are shared among (see FIT_WORKERS); "
                          f"0 or 1 fits in the server's own process (default {FIT_WORKERS_DEFAULT})")
+    ap.add_argument("--pipeline-track", type=int, default=PIPELINE_TRACK,
+                    help="where the client pipelines its frames, step frame f once f - N is done: 2 (default) "
+                         "overlaps the GPU's and the CPU's parts of consecutive frames, 1 is one after the other, "
+                         "0 never pipelines (see PIPELINE_TRACK)")
     ap.add_argument("--no-warm-up", action="store_true",
                     help="skip loading the models and tracking a made-up frame at start (see WARM_UP_SHAPE); "
                          "the first init then does both")
+    ap.add_argument("--sam2-precision", choices=["default", "fp32", "fp16", "bf16"], default=None,
+                    help="SAM2's precision, in place of the config's segmenter.params.precision "
+                         "(see PRECISIONS in sam2_real_time_segmenter.py; fp16 is the fast one on RTX 20xx)")
     args = ap.parse_args()
+    PIPELINE_TRACK = max(0, args.pipeline_track)
     # Before the pipeline: the workers start from a fresh interpreter (spawned),
     # so nothing the server loads is copied into them either way.
     start_fit_pool(args.fit_workers)
-    server = PoseServer(args.config, args.bind, archive=args.archive, trace_gpu=args.trace_gpu_memory)
+    start_check_pool()
+    server = PoseServer(args.config, args.bind, archive=args.archive, trace_gpu=args.trace_gpu_memory,
+                        sam2_precision=args.sam2_precision)
     try:
         if not args.no_warm_up:
             try:

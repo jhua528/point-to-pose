@@ -264,7 +264,7 @@ def render_saved(scene_dir, out_dir):
 
 
 def run_scene(ctx, server, scene_dir, track_frames, out_dir, same_scale=False, true_size=False, drop_colours=False,
-              answer=None, timeout_ms=None, init_list="init"):
+              answer=None, timeout_ms=None, init_list="init", pipeline=False):
     name = os.path.basename(scene_dir.rstrip("/"))
     order, names, K, meshes = load_scene(scene_dir, init_list)
 
@@ -329,11 +329,31 @@ def run_scene(ctx, server, scene_dir, track_frames, out_dir, same_scale=False, t
             title = f"{name}: init failed ({record['init_s']} s): {reply.get('error')}"
         else:
             last = reply
-            for k in range(track_frames):
-                r = request(sock, track_parts, 120000)
-                record.setdefault("track", []).append(r)
-                if r.get("ok"):
-                    last = r
+            t_track = time.time()
+            if pipeline:
+                # As pose_client.py sends by default: each request numbered,
+                # each reply the newest frame done, whichever request's; the
+                # stale ones (nothing done since) left out, and the requests
+                # sent until track_frames frames are done.
+                meta = json.loads(track_parts[0])
+                sent = 0
+                while len(record.get("track", [])) < track_frames and sent < 20 * track_frames:
+                    meta.update(pipeline=True, request_id=sent)
+                    sent += 1
+                    r = request(sock, [json.dumps(meta).encode()] + track_parts[1:], 120000)
+                    if r.get("stale") and r.get("ok"):
+                        continue
+                    record.setdefault("track", []).append(r)
+                    if r.get("ok"):
+                        last = r
+                record["track_requests"] = sent
+            else:
+                for k in range(track_frames):
+                    r = request(sock, track_parts, 120000)
+                    record.setdefault("track", []).append(r)
+                    if r.get("ok"):
+                        last = r
+            record["track_s"] = round(time.time() - t_track, 2)
             reply = last
             title = (f"{name}: init {record['init_s']} s, then {track_frames} track frames; "
                      f"frame {reply.get('frame_id')}")
@@ -370,7 +390,13 @@ def main():
                          "clicks, as the runs send them), 'init_located' (no clicks: located by the meshes) or "
                          "'init_clean' (the VLM's clicks off the part by Gazebo's truth left out); 'init' where "
                          "the scene has no such list")
+    ap.add_argument("--pipeline", action="store_true",
+                    help="send the track requests as pose_client.py does by default (with --timeout-ms): numbered, "
+                         "the server stepping one frame while it checks the one before (pose_server's "
+                         "PIPELINE_TRACK); --track-frames frames done, the stale replies between left out")
     args = ap.parse_args()
+    if args.pipeline and not args.timeout_ms:
+        ap.error("--pipeline needs --timeout-ms, as the client sends it")
     os.makedirs(args.out, exist_ok=True)
     ctx = zmq.Context()
     scenes = sorted(d for d in os.listdir(args.scenes) if os.path.isdir(os.path.join(args.scenes, d)))
@@ -384,7 +410,7 @@ def main():
             continue
         title, reply = run_scene(ctx, args.server, os.path.join(args.scenes, scene), args.track_frames, args.out, args.same_scale,
                                  args.true_size, args.drop_colours, args.answer_clicks, args.timeout_ms,
-                                 args.init_list)
+                                 args.init_list, args.pipeline)
         print(f"[replay] {title}", flush=True)
         if reply and reply.get("ok"):
             for n, b, l in zip(json.load(open(os.path.join(args.scenes, scene, "order.json")))["objects"],

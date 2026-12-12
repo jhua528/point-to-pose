@@ -23,7 +23,7 @@ from geometry_msgs.msg import Point, PoseArray, Pose, PoseStamped
 from rclpy.node import Node
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
-from rclpy.qos import DurabilityPolicy, QoSProfile
+from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from rclpy.time import Time
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
@@ -97,6 +97,11 @@ POSE_PRIOR_TOPIC = "/point2pose/pose_prior"
 # the tracker there; sent on as any prior, but the part is not set down -- its
 # last-seen box and a click asked of it stay as they were.
 HOLD_PRIOR_SOURCE = "robot_hold"
+# With --publish-masks: the pixels the tracker takes for the parts on each
+# frame published (pose_sever's mask_replies()), one mono8 image, 255 on any
+# part, with the colour image's header -- for the Agent to tell the parts'
+# own depth from something else's there (depth_obstacles, part_masks).
+PART_MASK_TOPIC = "/point2pose/part_mask"
 BINDING_COLOURS = [(0, 255, 255), (255, 0, 255), (255, 255, 0), (0, 128, 255), (128, 255, 0), (255, 128, 128)]
 # Box edges as corner-index pairs; the server orders corners so bit 0/1/2 of the
 # index flips x/y/z, hence edges join indices that differ in exactly one bit.
@@ -357,6 +362,33 @@ def encode_mask(mask):
             "bits": base64.b64encode(zlib.compress(np.packbits(mask).tobytes())).decode("ascii")}
 
 
+def decode_mask(spec, shape):
+    """encode_mask()'s `spec` as a bool mask, or None: unreadable, or not
+    of `shape` (h, w)."""
+    try:
+        h, w = (int(n) for n in spec["shape"])
+        if (h, w) != tuple(shape):
+            return None
+        bits = np.frombuffer(zlib.decompress(base64.b64decode(spec["bits"])), np.uint8)
+        return np.unpackbits(bits, count=h * w).reshape(h, w).astype(bool)
+    except (KeyError, TypeError, ValueError, zlib.error):
+        return None
+
+
+def part_mask(masks, lost, shape):
+    """The pixels of every part not `lost` in the server's `masks` (its
+    reply's, encode_mask()'s, None for a part without one), one bool mask of
+    `shape`; None where the reply has none."""
+    if not isinstance(masks, list):
+        return None
+    union = np.zeros(shape, dtype=bool)
+    for spec, gone in zip(masks, lost):
+        mask = None if gone or spec is None else decode_mask(spec, shape)
+        if mask is not None:
+            union |= mask
+    return union
+
+
 def off_robot(points, labels, robot):
     """(points, labels, dropped): each object's clicks less those on the
     robot's pixels (`robot`, None: none known) -- a click sent on the arm or
@@ -525,14 +557,16 @@ class PoseClient(Node):
         self.server_busy = False
         self.get_logger().info(f"connected to {args.server}")
 
-        self.create_subscription(CameraInfo, args.info_topic, self.on_info, 10)
+        image_qos = (qos_profile_sensor_data if getattr(args, "image_qos", "reliable") == "best_effort"
+                     else QoSProfile(depth=1))
+        self.create_subscription(CameraInfo, args.info_topic, self.on_info, image_qos)
         # Image callbacks keep running while the default group waits on the
         # server. Only the newest synchronized pair survives that wait.
         self._image_group = MutuallyExclusiveCallbackGroup()
         rgb_sub = message_filters.Subscriber(self, Image, args.rgb_topic,
-                                            qos_profile=QoSProfile(depth=1), callback_group=self._image_group)
+                                            qos_profile=image_qos, callback_group=self._image_group)
         depth_sub = message_filters.Subscriber(self, Image, args.depth_topic,
-                                              qos_profile=QoSProfile(depth=1), callback_group=self._image_group)
+                                              qos_profile=image_qos, callback_group=self._image_group)
         sync = message_filters.ApproximateTimeSynchronizer([rgb_sub, depth_sub], 2, 0.05)
         sync.registerCallback(self.on_frame)
         self._frame_timer = self.create_timer(0.01, self.process_latest_frame)
@@ -553,6 +587,9 @@ class PoseClient(Node):
         self.create_subscription(String, BINDING_TOPIC, self.on_binding, 10)
 
         self.pub = self.create_publisher(PoseArray, "/point2pose/poses", 10)
+        self.part_mask_pub = (self.create_publisher(Image, PART_MASK_TOPIC, 1)
+                              if getattr(args, "publish_masks", False) else None)
+        self.masks_missing_said = False
         self.bbox_pub = self.create_publisher(MarkerArray, BBOX_TOPIC, 10)
         # Vision may already be running with no selected objects. Retain this
         # session's names so it can subscribe even if discovery happens later.
@@ -583,6 +620,8 @@ class PoseClient(Node):
             self.get_logger().info(f"got intrinsics fx={self.K[0,0]:.1f} fy={self.K[1,1]:.1f}")
 
     def on_robot_description(self, msg):
+        if getattr(self.args, "no_robot_mask", False):
+            return  # The simulated arm is not present in the real camera image.
         if self.robot_links is not None:
             return
         rng = np.random.default_rng(0)
@@ -609,6 +648,8 @@ class PoseClient(Node):
         """The robot's pixels in this depth image (robot_pixels()), or None
         with no robot description or under half its links in TF yet; with
         `moving`, those of the links that move alone (moving_links())."""
+        if getattr(self.args, "no_robot_mask", False):
+            return np.zeros(metres.shape, dtype=bool)
         if not self.robot_links:
             return None
         links = {link: points for link, points in self.robot_links.items()
@@ -753,6 +794,7 @@ class PoseClient(Node):
         if self.K is None:
             return
         if (not self.initialized and self.robot_links is None
+                and not getattr(self.args, "no_robot_mask", False)
                 and time.time() - self.started < ROBOT_WAIT_S):
             return
         now = time.time()
@@ -771,6 +813,13 @@ class PoseClient(Node):
 
         rgb = self.bridge.imgmsg_to_cv2(rgb_msg, "bgr8")
         depth = self.bridge.imgmsg_to_cv2(depth_msg, "passthrough")
+        if depth.ndim != 2 or depth.shape != rgb.shape[:2]:
+            self.get_logger().error("RGB/depth dimensions differ; use depth aligned to RGB",
+                                    throttle_duration_sec=5.0)
+            return
+        if depth.dtype not in (np.uint16, np.float32):
+            self.get_logger().error("Depth must be uint16 or float32 metres", throttle_duration_sec=5.0)
+            return
         depth_factor = self.args.depth_factor
         if depth.dtype == np.float32:
             # float32 metres: send raw bytes so no precision is lost to quantisation.
@@ -783,6 +832,8 @@ class PoseClient(Node):
             "depth_factor": depth_factor,
             "timestamp": rgb_msg.header.stamp.sec + rgb_msg.header.stamp.nanosec * 1e-9,
         }
+        if getattr(self.args, "publish_masks", False):
+            meta["masks"] = True                # the parts' pixels in the reply (PART_MASK_TOPIC)
         extra = ()
         if self.initialized:
             # How long this client waits: the server answers within part of
@@ -941,6 +992,7 @@ class PoseClient(Node):
             self.get_logger().warn(f"discarding pose from an image received {age:.2f}s ago; "
                                    "waiting for the latest frame", throttle_duration_sec=2.0)
             return
+        self.publish_part_mask(reply, lost, rgb_msg.header, rgb.shape[:2])
         self.ask_binding(reply.get("bboxes"), rgb, rgb_msg.header)
         self.say_mesh_changes(reply.get("model_errors"))
         out = PoseArray()
@@ -962,8 +1014,9 @@ class PoseClient(Node):
                 lost[index] = True
             out.poses.append(p)
         self.pub.publish(out)
-        self.publish_world_poses(out, lost)
+        # Preserve camera-frame evidence before missing world TF invalidates world caches.
         markers = self.bbox_markers(reply.get("bboxes"), lost, rgb_msg.header, poses)
+        self.publish_world_poses(out, lost)
         markers.markers += self.publish_obstacles(reply.get("obstacles"), rgb_msg.header,
                                                   renamed=meta["cmd"] == "init").markers
         self.bbox_pub.publish(markers)
@@ -977,6 +1030,23 @@ class PoseClient(Node):
                                                   rgb_msg.header.frame_id, moving=True),
                           reply.get("bboxes"), depth.astype(np.float64) / depth_factor,
                           rgb_msg.header.frame_id)
+
+    def publish_part_mask(self, reply, lost, header, shape):
+        """The parts' pixels on the frame of `reply` (part_mask()), on
+        PART_MASK_TOPIC with the frame's `header`, where --publish-masks;
+        said once where the server sends none."""
+        if self.part_mask_pub is None:
+            return
+        mask = part_mask(reply.get("masks"), lost, shape)
+        if mask is None:
+            if not self.masks_missing_said:
+                self.masks_missing_said = True
+                self.get_logger().warn("--publish-masks: the server sends no masks (its pose_sever.py predates "
+                                       "them); the parts' masks are not published")
+            return
+        msg = self.bridge.cv2_to_imgmsg(mask.astype(np.uint8) * 255, "mono8")
+        msg.header = header
+        self.part_mask_pub.publish(msg)
 
     def ask_for_clicks(self, reply, rgb, header):
         """The server's need_click (CLICK_REQUEST_TOPIC): the objects it could
@@ -1900,6 +1970,9 @@ def main():
     ap.add_argument("--rgb-topic", default="/camera/color/image_raw")
     ap.add_argument("--depth-topic", default="/camera/depth/image_rect_raw")
     ap.add_argument("--info-topic", default="/camera/color/camera_info")
+    ap.add_argument("--image-qos", choices=("reliable", "best_effort"), default="reliable")
+    ap.add_argument("--no-robot-mask", action="store_true",
+                    help="do not exclude the simulated robot from an external camera's image")
     ap.add_argument("--points", default="[[[320,240]]]",
                     help="JSON: one [[x,y],...] list per object; [] for an object with a mesh "
                          "has the server locate it by the mesh")
@@ -1915,6 +1988,11 @@ def main():
     ap.add_argument("--baseline", action="store_true",
                     help="the unmodified Point2Pose, for the A2 comparison: one uniform scale per mesh, no "
                          "per-frame depth correction, no ways round in doubt, no click requests, no pose priors")
+    ap.add_argument("--publish-masks", action="store_true",
+                    help=f"ask the server for the parts' pixels on each frame and publish them on "
+                         f"{PART_MASK_TOPIC} (mono8, the colour image's header): the Agent then tells the "
+                         "parts' own depth from something else's (its part_masks parameter). Needs a "
+                         "pose_sever.py that sends them")
     ap.add_argument("--same-scale-meshes", action="store_true",
                     help="the meshes of --models come from one reconstruction, so are off the parts' "
                          "true sizes by about one factor: a part's scale is then checked against the "
@@ -1980,6 +2058,8 @@ def main():
                          "sent without points, located by its mesh, adds "
                          f"{LOCATE_TIMEOUT_MS // 1000} s to it")
     args = ap.parse_args()
+    if not np.isfinite(args.depth_factor) or args.depth_factor <= 0:
+        ap.error("--depth-factor must be finite and positive")
 
     # Each name becomes a topic (/detected/<name>_pose) the Agent subscribes to.
     args.objects = [name.strip() for name in args.objects.split(",")]

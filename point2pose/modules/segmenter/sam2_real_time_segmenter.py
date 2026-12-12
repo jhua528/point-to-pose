@@ -1,3 +1,5 @@
+import contextlib
+import functools
 import os
 
 import numpy as np
@@ -15,6 +17,32 @@ if torch.cuda.is_available():
         # turn on tfloat32 for Ampere GPUs
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
+
+
+# SAM2's precision (config "precision"): its whole share of a frame's time.
+# "default" leaves each thread as it is: bf16 autocast on the thread that
+# imported this module (above), fp32 on any other, e.g. pose_server's track
+# thread. On a card with no bf16 units (Turing: RTX 20xx) bf16 is slower than
+# fp32; fp16 uses the tensor cores. Measured 2026-12-11 on an RTX 2070 SUPER,
+# hiera_large, one frame tracked: fp32 555 ms, bf16 670 ms, fp16 210 ms, the
+# fp16 mask 0.999 IoU of the fp32 one.
+PRECISIONS = {
+    "default": None,
+    "fp32": torch.float32,
+    "fp16": torch.float16,
+    "bf16": torch.bfloat16,
+}
+
+
+def _in_precision(method):
+    """Run a method that calls SAM2 in the segmenter's precision."""
+
+    @functools.wraps(method)
+    def run(self, *args, **kwargs):
+        with self._precision():
+            return method(self, *args, **kwargs)
+
+    return run
 
 
 @SEGMENTER.register_module("sam2")
@@ -69,6 +97,19 @@ class Sam2RealTimeSegmenter(Segmenter):
         self.propose_points_per_side = int(config.get("propose_points_per_side", 24))
         # Tracked masks made exclusive (see _non_overlapping()).
         self.non_overlapping = bool(config.get("non_overlapping", True))
+        # See PRECISIONS.
+        self.precision = str(config.get("precision", "default")).lower()
+        if self.precision not in PRECISIONS:
+            raise ValueError(f"segmenter precision {self.precision!r}: expected one of {sorted(PRECISIONS)}")
+        print(f"[SAM2] precision: {self.precision}")
+
+    def _precision(self):
+        dtype = PRECISIONS[self.precision]
+        if dtype is None:
+            return contextlib.nullcontext()
+        if dtype == torch.float32:
+            return torch.autocast(device_type="cuda", enabled=False)
+        return torch.autocast(device_type="cuda", dtype=dtype)
 
     def add_input_object(self, points, labels):
         """
@@ -89,6 +130,7 @@ class Sam2RealTimeSegmenter(Segmenter):
         """Drop any pending prompt objects (does not affect an active track)."""
         self.input_objects = []
 
+    @_in_precision
     def preview(self, image, objects_points, objects_labels):
         """
         Run SAM2 on the given per-object prompt points and return their masks for
@@ -122,6 +164,7 @@ class Sam2RealTimeSegmenter(Segmenter):
             )
         return video_res_masks
 
+    @_in_precision
     def propose(self, image, **amg_kwargs):
         """
         Class-agnostic mask proposals for `image` (SAM2 "segment everything"),
@@ -142,6 +185,7 @@ class Sam2RealTimeSegmenter(Segmenter):
         records.sort(key=lambda r: -r["area"])
         return [np.asarray(r["segmentation"], bool) for r in records]
 
+    @_in_precision
     def initialize(self, image, mask=None):
         """
         Initialize the segmenter with the provided points or mask.
@@ -252,6 +296,7 @@ class Sam2RealTimeSegmenter(Segmenter):
             f"Unsupported mask shape: {arr.shape}. Expected 2D, 3D, 4D, or list/tuple."
         )
 
+    @_in_precision
     def segment(self, image):
         """
         Segment the image using SAM2 with the provided bounding boxes.
