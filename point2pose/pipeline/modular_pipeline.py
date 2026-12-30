@@ -802,6 +802,62 @@ class ModularPipeline:
 
             self.data_logger.log(log_payload)
 
+    def reseed_object(self, obj_id, frame, pose):
+        """Start object `obj_id` tracking again at `pose` (object frame-0 to
+        camera, as obj.pose) on `frame` -- one stepped already, its mask set --
+        where the caller found it again after it was lost (pose_server's
+        recovery by the mask's box): points sampled afresh on its mask there,
+        lifted with that frame's depth and taken into its map at `pose` as
+        confirmed points, its lost flag cleared. The points it had stay, as
+        they are. Returns how many points were added."""
+        from point2pose.data_types.sampler_context import SamplerContext
+        from point2pose.utils.transform import transform_pts
+
+        obj = self.objects[obj_id]
+        pose = np.asarray(pose, dtype=np.float64)
+        kf = self.kf_manager
+        ctx = SamplerContext(frame=None, min_depth=kf.min_depth, max_depth=kf.max_depth)
+        ctx.update_sampler_context(frame=frame, track_table=self.track_table)
+        points = kf.sampler.sample(ctx, obj_id)
+        if points is None or len(points) == 0:
+            return 0
+        points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+        indices = self.frontend.tracker.add_query_points(frame, points)
+        self.track_table.add_new_points_to_track_obj_maps(indices, obj_id)
+        xyz, valid = convert_pixel_to_world(
+            pixel=points,
+            depth_image=frame.depth,
+            cam_intrinsics=frame.intrinsics,
+            depth_factor=frame.depth_factor,
+            fill_missing_depth=kf.fill_missing_depth,
+            window_size=kf.fill_depth_win_size,
+            min_neighbors=kf.fill_depth_min_neighbors,
+            max_depth=kf.max_depth,
+            min_depth=kf.min_depth,
+        )
+        valid = np.asarray(valid, dtype=bool).reshape(-1)
+        obj.add_key_points(
+            transform_pts(inverse_SE3(pose), xyz),
+            0.1 * np.ones(len(points), dtype=float),
+            valid.copy(),
+            np.asarray(indices),
+            frame.id,
+        )
+        self.track_table.append_track_table(
+            track_2d=points,
+            track_3d=xyz,
+            valid=valid,
+            uncertainties=0.5 * np.ones(len(points), dtype=float),
+            visibles=np.ones(len(points), dtype=bool),
+        )
+        obj.pose = pose.copy()
+        obj.lost = False
+        obj.lost_streak = 0
+        # Sampling may go on at once (KeyFrameManager.update()'s cool-down).
+        if getattr(kf, "sample_stabilize_frames", None) is not None:
+            kf._sample_stable_count[obj_id] = kf.sample_stabilize_frames
+        return len(points)
+
     def _pose_matrix_to_tum_format(self, pose_matrix, timestamp=None):
         if timestamp is None:
             timestamp = time.time()

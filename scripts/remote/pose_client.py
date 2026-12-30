@@ -24,6 +24,7 @@ from rclpy.node import Node
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+from rcl_interfaces.msg import SetParametersResult
 from rclpy.time import Time
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
@@ -35,6 +36,10 @@ from yolo_msgs.msg import BoundingBox3D
 from pose_stream import LatestFrame
 
 BBOX_TOPIC = "/point2pose/bboxes"
+# The ROS parameter (bool, default true) that shows or hides the cyan boxes of
+# SAM2's masks (mask_bbox_markers()) while running: Studio's "Mask Boxes"
+# button sets it (ros2 param set /point2pose_client show_mask_bboxes false).
+MASK_BBOX_PARAM = "show_mask_bboxes"
 # Where the server cannot locate an object by its mesh for sure -- it fits no
 # place, only weakly, or several places about as well (pose_server's
 # NeedClick) -- the person is asked to click it: the request goes out on
@@ -152,8 +157,10 @@ RELOCATE_EVERY_S = 60.0
 # not located by its mesh: on RELOCATE_CLICKS points of its surface (samples
 # RELOCATE_SPACING_M apart), at least RELOCATE_MIN_SEEN of them seen -- the
 # image's depth within RELOCATE_DEPTH_M of theirs, off the arm. The rest are
-# located by their meshes. Not while both fingertips' visuo-tactile sensors
-# touch something (TACTILE_TOPIC, a reading no older than TACTILE_FRESH_S) if
+# located by their meshes. Not while the fingertips' visuo-tactile sensors
+# -- each there is: both, or the real experiment's one gel on the thicker
+# pad (2026-12-15) -- touch something (TACTILE_TOPIC, a reading no older
+# than TACTILE_FRESH_S) if
 # one of those the hand may hold: the hand (HAND_LINK, between the fingertips)
 # within RELOCATE_HAND_M of its box, or of where it was last seen since it was
 # lost. A part in the hand is not found there by its mesh: the ring pulled off
@@ -166,6 +173,13 @@ RELOCATE_EVERY_S = 60.0
 # after each failure in a row up to RELOCATE_RETRY_MAX_S.
 TACTILE_TOPIC = "/tactile/state"
 TACTILE_FRESH_S = 5.0
+# A part held is felt with breaks of 0.1-0.7 s (batches of 2026-12-26), and
+# the readings that came while this client waited for a reply, a second or so,
+# are read late: the fingertips touch nothing once none has for this long. One
+# such break, read 1.5 s late, had the init sent again for RI-S3-2's ring in
+# the hand; the next reading held that init back, the bar's pose withdrawn
+# with it, until the trial was over (2026-12-26).
+TACTILE_RELEASE_S = 2.0
 HAND_LINK = "gripper_center"
 RELOCATE_HAND_M = 0.03
 RELOCATE_CLICKS = 3
@@ -187,18 +201,46 @@ OBSTACLE_PREFIX = "obstacle_"
 # nearest the last published: the RI box, 272 x 269 mm, published from one
 # reply to the next turned 180 deg on 12 of 29, the same box.
 OBSTACLE_SIDE_TIE = 0.1
+# The largest side a mesh's texture is sent at; the server uses it at no more (PHOTO_TEXTURE_MAX_PX).
+TEXTURE_MAX_PX = 2048
 
 
-def read_obj(path, colours=False):
+def _mtl_textures(path):
+    """{material: texture image path} of an MTL file's map_Kd lines (the last
+    word of each, relative to the file); {} where it cannot be read."""
+    out, material = {}, None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                fields = line.split("#", 1)[0].split()
+                if not fields:
+                    continue
+                if fields[0] == "newmtl" and len(fields) > 1:
+                    material = " ".join(fields[1:])
+                elif fields[0] == "map_Kd" and len(fields) > 1 and material is not None:
+                    out[material] = os.path.join(os.path.dirname(path), fields[-1])
+    except OSError:
+        return {}
+    return out
+
+
+def read_obj(path, colours=False, texture=False):
     """Vertices (float32, metres) and triangles (int32) of an OBJ mesh; with
     `colours`, also each vertex's RGB (uint8), or None unless every v line
-    carries one after its position ("v x y z r g b", 0-1 or 0-255).
+    carries one after its position ("v x y z r g b", 0-1 or 0-255); with
+    `texture` (after the colours), its texture: (each triangle's corners' UVs
+    (float32, (faces, 3, 2), NaN on a corner without one or a face of another
+    texture), the image (RGB uint8)), or None. The texture is the map_Kd of
+    its mtllib's materials that the most faces use; a reconstruction's is
+    usually the one.
 
-    Only v and f lines matter; polygons are fanned into triangles, and face
-    indices may carry /texture/normal parts or count back from the end.
+    Only v, vt, f, mtllib and usemtl lines matter; polygons are fanned into
+    triangles, and face indices may carry /texture/normal parts or count
+    back from the end.
     """
-    vertices, faces, rgb = [], [], []
-    with open(path, encoding="utf-8") as stream:
+    vertices, faces, rgb, uv, corners, materials = [], [], [], [], [], []
+    libraries, material = [], None
+    with open(path, encoding="utf-8", errors="replace") as stream:
         for line in stream:
             fields = line.split("#", 1)[0].split()
             if not fields:
@@ -207,20 +249,63 @@ def read_obj(path, colours=False):
                 vertices.append([float(x) for x in fields[1:4]])
                 if len(fields) >= 7:
                     rgb.append([float(x) for x in fields[4:7]])
+            elif fields[0] == "vt" and len(fields) >= 3:
+                uv.append([float(fields[1]), float(fields[2])])
             elif fields[0] == "f":
-                ids = [int(x.split("/")[0]) for x in fields[1:]]
+                parts = [x.split("/") for x in fields[1:]]
+                ids = [int(x[0]) for x in parts]
                 ids = [i - 1 if i > 0 else len(vertices) + i for i in ids]
-                faces.extend((ids[0], ids[k], ids[k + 1]) for k in range(1, len(ids) - 1))
+                tex = [int(x[1]) if len(x) > 1 and x[1] else 0 for x in parts]
+                tex = [i - 1 if i > 0 else (len(uv) + i if i < 0 else -1) for i in tex]
+                for k in range(1, len(ids) - 1):
+                    faces.append((ids[0], ids[k], ids[k + 1]))
+                    corners.append((tex[0], tex[k], tex[k + 1]))
+                    materials.append(material)
+            elif fields[0] == "mtllib" and len(fields) > 1:
+                libraries.append(os.path.join(os.path.dirname(path), " ".join(fields[1:])))
+            elif fields[0] == "usemtl" and len(fields) > 1:
+                material = " ".join(fields[1:])
     v, f = np.asarray(vertices, np.float32), np.asarray(faces, np.int32)
     if v.ndim != 2 or v.shape[1] != 3 or not len(f) or f.min() < 0 or f.max() >= len(v):
         raise ValueError(f"{path}: no usable vertices and faces")
-    if not colours:
-        return v, f
-    c = None
-    if len(rgb) == len(v):
-        c = np.asarray(rgb, np.float64)
-        c = np.clip(np.round(c * 255 if c.max() <= 1.0 else c), 0, 255).astype(np.uint8)
-    return v, f, c
+    out = (v, f)
+    if colours:
+        c = None
+        if len(rgb) == len(v):
+            c = np.asarray(rgb, np.float64)
+            c = np.clip(np.round(c * 255 if c.max() <= 1.0 else c), 0, 255).astype(np.uint8)
+        out += (c,)
+    if texture:
+        out += (_obj_texture(path, uv, corners, materials, libraries),)
+    return out
+
+
+def _obj_texture(path, uv, corners, materials, libraries):
+    """read_obj()'s texture, or None (see there)."""
+    if not uv or not libraries:
+        return None
+    maps = {}
+    for library in libraries:
+        maps.update(_mtl_textures(library))
+    counts = {}
+    for material in materials:
+        if material in maps:
+            counts[material] = counts.get(material, 0) + 1
+    if not counts:
+        return None
+    chosen = max(counts, key=counts.get)
+    image = cv2.imread(maps[chosen], cv2.IMREAD_COLOR)
+    if image is None:
+        print(f"{path}: texture {maps[chosen]} unreadable; sent without", file=sys.stderr)
+        return None
+    uv = np.asarray(uv, np.float32)
+    corners = np.asarray(corners, np.int64)
+    uvs = np.full(corners.shape + (2,), np.nan, np.float32)
+    ok = (corners >= 0) & (corners < len(uv)) & np.array([m == chosen for m in materials])[:, None]
+    uvs[ok] = uv[corners[ok]]
+    if not np.isfinite(uvs).all(axis=(1, 2)).any():
+        return None
+    return uvs, cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
 
 def rigid(value):
@@ -538,8 +623,11 @@ class PoseClient(Node):
         self.relocate_keep = []
         # Inits sent again that failed in a row, and when the next may go.
         self.relocate_failures, self.relocate_retry_at = 0, 0.0
-        # (time, both fingertips in contact) of the last tactile reading.
-        self.tactile = None
+        # (time, every fingertip with a gel in contact) of the last tactile reading.
+        self.tactile, self.touched_at = None, -np.inf
+        # Whether the server still tracks as before an init to be sent again:
+        # none went yet (relocate()), and it can be called off.
+        self.relocate_unsent = False
         # The clicks asked for (ask_for_clicks()): {"points", "labels", "asked",
         # "candidates", "shape"}, None while nothing is asked.
         self.awaiting_clicks = None
@@ -591,6 +679,8 @@ class PoseClient(Node):
                               if getattr(args, "publish_masks", False) else None)
         self.masks_missing_said = False
         self.bbox_pub = self.create_publisher(MarkerArray, BBOX_TOPIC, 10)
+        self.show_mask_bboxes = bool(self.declare_parameter(MASK_BBOX_PARAM, True).value)
+        self.add_on_set_parameters_callback(self.on_set_parameters)
         # Vision may already be running with no selected objects. Retain this
         # session's names so it can subscribe even if discovery happens later.
         self.objects_pub = self.create_publisher(
@@ -602,17 +692,21 @@ class PoseClient(Node):
 
     def on_tactile(self, msg):
         try:
+            # Only the fingers with a gel have readings: both, or one.
             fingers = json.loads(msg.data)["fingers"]
-            both = all(bool((fingers.get(side) or {}).get("contact")) for side in ("left", "right"))
+            touching = bool(fingers) and all(bool((reading or {}).get("contact")) for reading in fingers.values())
         except Exception:
             return
-        self.tactile = (time.time(), both)
+        self.tactile = (time.time(), touching)
+        if touching:
+            self.touched_at = self.tactile[0]
 
     def touching(self) -> bool:
-        """Whether both fingertips touched something on the last reading, one
-        no older than TACTILE_FRESH_S."""
-        reading = getattr(self, "tactile", None)
-        return bool(reading and reading[1] and time.time() - reading[0] <= TACTILE_FRESH_S)
+        """Whether every fingertip with a gel touched something on the last reading, one
+        no older than TACTILE_FRESH_S, or on one within TACTILE_RELEASE_S."""
+        reading, now = getattr(self, "tactile", None), time.time()
+        return bool(reading and (reading[1] and now - reading[0] <= TACTILE_FRESH_S
+                                 or now - getattr(self, "touched_at", -np.inf) <= TACTILE_RELEASE_S))
 
     def on_info(self, msg):
         if self.K is None:
@@ -745,9 +839,16 @@ class PoseClient(Node):
                 meta["models"][-1]["unit_m"] = float(self.args.mesh_unit)
             if colours is not None:
                 meta["models"][-1]["colours"] = True
+            texture = b""
+            if name in self.args.model_textures:
+                # Each face's corners' UVs, then the image (the server's PHOTO_SAMPLES).
+                uvs, encoded = self.args.model_textures[name]
+                meta["models"][-1]["texture"] = {"bytes": len(encoded)}
+                texture = uvs.astype("<f4").tobytes() + encoded
             frames.append(zlib.compress(vertices.astype("<f4").tobytes()
                                         + faces.astype("<i4").tobytes()
-                                        + (b"" if colours is None else colours.tobytes())))
+                                        + (b"" if colours is None else colours.tobytes())
+                                        + texture))
         return frames
 
     def request(self, meta, rgb, depth, extra=()):
@@ -883,6 +984,8 @@ class PoseClient(Node):
                 f"initializing {len(self.object_names)} object(s), {len(extra)} with a "
                 f"mesh; robot {robot_note}; allowing {self.args.init_timeout_ms / 1000:.0f} s")
 
+        if meta["cmd"] == "init":
+            self.relocate_unsent = False                # the server's session is begun again with it
         try:
             reply = self.request(meta, rgb, depth, extra)
         except zmq.Again:
@@ -1016,6 +1119,8 @@ class PoseClient(Node):
         self.pub.publish(out)
         # Preserve camera-frame evidence before missing world TF invalidates world caches.
         markers = self.bbox_markers(reply.get("bboxes"), lost, rgb_msg.header, poses)
+        markers.markers += self.mask_bbox_markers(reply.get("mask_bboxes"), rgb_msg.header,
+                                                  reply.get("mask_trust")).markers
         self.publish_world_poses(out, lost)
         markers.markers += self.publish_obstacles(reply.get("obstacles"), rgb_msg.header,
                                                   renamed=meta["cmd"] == "init").markers
@@ -1420,7 +1525,7 @@ class PoseClient(Node):
         taken from in front of it leaves the cart in view there, the robot's
         own pixels where the part was (the ring, 2026-10-29). A part with a
         mesh still tracked is clicked where its mesh is seen in `metres`
-        (mesh_clicks()), the others located by their meshes; not while both
+        (mesh_clicks()), the others located by their meshes; not while the
         fingertips touch something if the hand may hold one of those
         (near_hand())."""
         if time.time() - self.last_relocate < RELOCATE_EVERY_S:
@@ -1476,11 +1581,11 @@ class PoseClient(Node):
         self.relocate_points = (points, labels)
         self.relocate_by_mesh, self.relocate_carried, self.relocate_keep = by_mesh, carried, keep
         self.last_relocate = time.time()
-        self.initialized = False
+        self.initialized, self.relocate_unsent = False, True
         self._invalidate_all()
 
     def held_back(self, due, held) -> bool:
-        """Whether the init is not sent again for `due` now: both fingertips
+        """Whether the init is not sent again for `due` now: the fingertips
         touch something and the hand may hold `held`, to be located by their
         meshes."""
         if not (held and self.touching()):
@@ -1494,10 +1599,21 @@ class PoseClient(Node):
         """Whether an init sent again (relocate()) is not to go on this frame:
         the last one failed too recently (relocation_failed()), or the
         fingertips touch something and a part it locates by its mesh may be
-        in the hand (near_hand())."""
+        in the hand (near_hand()) -- called off then, tracking on, if it was
+        not sent yet."""
         if self.initialized or self.relocate_points is None:
             return False
         held = [name for name in self.relocate_by_mesh if self.near_hand(name)]
+        if held and self.touching() and getattr(self, "relocate_unsent", False):
+            # Not sent yet: the server tracks on, and the parts it did not
+            # lose are sent again with the next reply, not kept from the Agent
+            # until the hand lets go -- which waited for them.
+            self.get_logger().info(f"not locating the objects again: the fingertips touch something, "
+                                   f"{', '.join(held)} may be in the hand; tracking on")
+            self.initialized, self.relocate_unsent = True, False
+            self.relocate_points, self.last_relocate = None, 0.0
+            self.relocate_by_mesh, self.relocate_carried, self.relocate_keep = [], {}, []
+            return False
         if held and self.touching():
             self.get_logger().info(f"locating the objects again waits: the fingertips touch something, "
                                    f"{', '.join(held)} may be in the hand", throttle_duration_sec=30.0)
@@ -1963,6 +2079,67 @@ class PoseClient(Node):
             markers.markers.append(m)
         return markers
 
+    def on_set_parameters(self, params):
+        """MASK_BBOX_PARAM set while running: a bool, taken; anything else for
+        it refused. Other parameters as rclpy takes them."""
+        for param in params:
+            if param.name != MASK_BBOX_PARAM:
+                continue
+            if not isinstance(param.value, bool):
+                return SetParametersResult(successful=False, reason=f"{MASK_BBOX_PARAM} takes true or false")
+            self.show_mask_bboxes = param.value
+            self.get_logger().info(f"mask boxes {'shown' if param.value else 'hidden'}")
+        return SetParametersResult(successful=True)
+
+    def mask_bbox_markers(self, mask_bboxes, header, mask_trust=None):
+        """One cyan wireframe per object (namespace point2pose_mask_bbox): the
+        box of SAM2's mask and its depth on a recent frame (pose_sever's
+        mask_bboxes(), its "box_frame"), beside the tracked box drawn green by
+        bbox_markers(). Drawn for a lost object too: SAM2 may still have it.
+        None from a server that sends none: nothing drawn. Yellow where the
+        server trusts it on this frame (`mask_trust`, pose_server's
+        trust_mask_boxes(): alike the pose's box, so the pose is corrected
+        to it, or the part found again at it)."""
+        markers = MarkerArray()
+        if not getattr(self, "show_mask_bboxes", True):
+            # Hidden (MASK_BBOX_PARAM): each one drawn before taken away at once.
+            for obj_id in range(len(self.object_names)):
+                m = Marker()
+                m.header, m.ns, m.id, m.action = header, "point2pose_mask_bbox", obj_id, Marker.DELETE
+                markers.markers.append(m)
+            return markers
+        if not isinstance(mask_bboxes, list):
+            return markers
+        for obj_id, box in enumerate(mask_bboxes[:len(self.object_names)]):
+            m = Marker()
+            m.header = header
+            m.ns = "point2pose_mask_bbox"
+            m.id = obj_id
+            try:
+                corners = np.asarray(box["corners"], dtype=np.float64)
+            except (KeyError, TypeError, ValueError):
+                corners = None
+            if corners is None or corners.shape != (8, 3) or not np.all(np.isfinite(corners)):
+                m.action = Marker.DELETE
+                markers.markers.append(m)
+                continue
+            m.type = Marker.LINE_LIST
+            m.action = Marker.ADD
+            m.pose.orientation.w = 1.0
+            m.scale.x = 0.003
+            trust = mask_trust[obj_id] if isinstance(mask_trust, list) and obj_id < len(mask_trust) else None
+            if isinstance(trust, dict) and trust.get("trusted"):
+                m.color.r, m.color.g, m.color.b, m.color.a = 1.0, 0.85, 0.1, 1.0
+            else:
+                m.color.r, m.color.g, m.color.b, m.color.a = 0.1, 0.9, 1.0, 1.0
+            lifetime = max(BBOX_LIFETIME_SEC, BBOX_LIFETIME_UPDATES / self.args.rate)
+            m.lifetime.sec, m.lifetime.nanosec = int(lifetime), int(lifetime % 1 * 1e9)
+            for a, b in BOX_EDGES:
+                m.points.append(Point(x=corners[a][0], y=corners[a][1], z=corners[a][2]))
+                m.points.append(Point(x=corners[b][0], y=corners[b][1], z=corners[b][2]))
+            markers.markers.append(m)
+        return markers
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -2018,6 +2195,10 @@ def main():
                     help="send each mesh's vertex colours (an OBJ's \"v x y z r g b\" lines), which the "
                          "server then also locates its part by: of two parts alike in size and shape, "
                          "the one in the mesh's colours")
+    ap.add_argument("--no-mesh-texture", action="store_true",
+                    help="do not send the meshes' textures (an OBJ's vt lines and its mtllib's map_Kd image). "
+                         "Sent, the server sets the mesh's colours against the camera's in the fit: which way "
+                         "round a part lies, its pose refined, and the ways round in doubt voted on")
     ap.add_argument("--grasps", default=None,
                     help="JSON file: {name: [4x4, ...]}, each the gripper's pose in that object's mesh frame "
                          "and units; each reply then says which no way round in doubt changes "
@@ -2102,10 +2283,27 @@ def main():
             ap.error(f"{name}: no points and no mesh in --models to locate it by")
     args.init_timeout_ms += LOCATE_TIMEOUT_MS * sum(1 for points in groups if not points)
     try:
-        loaded = {name: read_obj(path, colours=True) for name, path in paths.items()}
+        loaded = {name: read_obj(path, colours=True, texture=not args.no_mesh_texture)
+                  for name, path in paths.items()}
     except (OSError, ValueError) as exc:
         ap.error(f"--models: {exc}")
-    args.models = {name: (v, f) for name, (v, f, _) in loaded.items()}
+    args.models = {name: (v, f) for name, (v, f, *_) in loaded.items()}
+    # Each mesh's texture: its UVs and the image, encoded once (JPEG, at most
+    # TEXTURE_MAX_PX a side).
+    args.model_textures = {}
+    for name, (_, _, _, *rest) in loaded.items():
+        texture = rest[0] if rest else None
+        if texture is None:
+            continue
+        uvs, image = texture
+        big = max(image.shape[:2])
+        if big > TEXTURE_MAX_PX:
+            image = cv2.resize(image, None, fx=TEXTURE_MAX_PX / big, fy=TEXTURE_MAX_PX / big,
+                               interpolation=cv2.INTER_AREA)
+        ok, encoded = cv2.imencode(".jpg", cv2.cvtColor(image, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 92])
+        if ok:
+            args.model_textures[name] = (uvs, encoded.tobytes())
+            print(f"{name}: sending its texture, {image.shape[1]} x {image.shape[0]}", file=sys.stderr)
     args.grasp_flip_axis = None if args.grasp_flip_axis == "none" else np.eye(3)["xyz".index(args.grasp_flip_axis)]
     if args.grasps:
         try:
@@ -2118,7 +2316,7 @@ def main():
             ap.error("--grasps: only objects with a mesh in --models have grasps in its frame")
     else:
         args.grasps = {}
-    args.model_colours = ({name: c for name, (_, _, c) in loaded.items() if c is not None}
+    args.model_colours = ({name: c for name, (_, _, c, *_) in loaded.items() if c is not None}
                           if args.mesh_colours else {})
     for name in sorted(set(paths) - set(args.model_colours) if args.mesh_colours else ()):
         print(f"--mesh-colours: {name}'s mesh has no colour on every vertex; sent without", file=sys.stderr)

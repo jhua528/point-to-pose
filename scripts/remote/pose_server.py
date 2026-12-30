@@ -76,7 +76,7 @@ IN_FIT_WORKER = os.environ.get(FIT_WORKER_ENV) == "1"
 import cv2
 import numpy as np
 from scipy.spatial import ConvexHull, cKDTree
-from scipy.sparse import coo_matrix
+from scipy.sparse import coo_matrix, identity
 from scipy.sparse.csgraph import connected_components
 
 if not IN_FIT_WORKER:
@@ -271,6 +271,15 @@ def frame_metres(frame):
     metres = as_numpy(frame.depth) / frame.depth_factor
     _frame_metres[0] = (frame, frame.depth, frame.depth_factor, metres)
     return metres
+
+
+def _frame_time(frame):
+    """`frame`'s time (s, the client's image stamp), or None without one."""
+    try:
+        t = float(getattr(frame, "timestamp", None))
+    except (TypeError, ValueError):
+        return None
+    return t if np.isfinite(t) else None
 
 
 _frame_metres = [None]
@@ -716,6 +725,391 @@ def fit_box(mask, metres, K, rng=None, view=None):
     return T, extent, f"{int(keep.sum())} of {int(mask.sum())} mask px, {note}"
 
 
+# Mask boxes (Server.mask_bboxes()). A depth camera's pixels on a part's
+# outline mix it with what lies behind (flying pixels), strung out along the
+# line of sight; min_obb() takes every point to its ends, so they and the
+# depth's noise stretched the box along the view 20-30 mm, by a different
+# length each frame (2026-12-19). An edge pixel goes where its depth lies off
+# the surface its MASK_BOX_EDGE_NEIGHBOURS nearest inner pixels make, carried
+# out to it, by more than MASK_BOX_EDGE_SPANS pixel spans for each pixel
+# between them (plus one) and MASK_BOX_EDGE_SIGMAS of the depth's noise about
+# those surfaces; the extent is then between percentiles of the points rather
+# than their ends. On a synthetic 80 x 21 x 20 mm part, half its outline's
+# pixels flying, the box along the view 22-26 mm, 23-24 without them.
+MASK_BOX_EDGE_SPANS = 1.0
+MASK_BOX_EDGE_NEIGHBOURS = 12
+MASK_BOX_EDGE_SIGMAS = 3.0
+MASK_BOX_TRIM_PERCENT = 0.5
+# Server.smooth_mask_boxes(): the boxes an extent is the median of, and how far
+# a box's axes may turn from the last's and still be the same box's.
+MASK_BOX_SMOOTH_BOXES = 5
+MASK_BOX_SMOOTH_MAX_DEG = 25.0
+# A tracked part's mask box is measured along the axes of the box the reply
+# sends for it (mask_depth_box()'s `axes`): its extent and centre only, not its
+# axes. One view shows a part's front -- one face or two, an L across -- and
+# several boxes about those points are near the least volume, turned apart:
+# min_obb() took one or another as the depth's noise moved, the box's sides
+# swapping and its axes turning 30 deg and more from frame to frame on a part
+# that did not move (a live tester: 63 x 144 x 195, 143 x 125 x 60 and
+# 142 x 65 x 198 mm; a rendered one standing on an edge, every box 29-34 deg
+# off; 2026-12-20). A rigid part's axes change only as it moves, and the
+# tracked motion says how. A part lost, its axes not known, is boxed by
+# min_obb() as before. False: min_obb() for every part.
+MASK_BOX_AXES = True
+# Each frame's published mesh pose checked against what SAM2 segments of the
+# part (mesh_outline_check(), the reply's "model_outline"): the mesh's outline
+# as published -- its surface samples projected and closed over their spacing
+# -- against the part's mask, both on every MODEL_OUTLINE_STEP-th pixel each
+# way, less what the robot or another part covers (where the part is out of
+# sight). Its IoU, the share of the outline off the mask ("outside": the mesh
+# past the data) and of the mask off the outline ("uncovered": the data the
+# mesh does not explain). The fit's cost weighs the first only: a mesh turned,
+# narrowed and inside the part's points scores well, its outline 1 % outside a
+# mask 34 % uncovered (a live tester, 2026-12-21). A check only: it changes no
+# pose. Logged every MODEL_OUTLINE_LOG_EVERY frames an object. 0.3 ms an object
+# on a 640 x 480 frame, its outline within 0.97 IoU of the mesh's rendered one.
+MODEL_OUTLINE_STEP = 2
+MODEL_OUTLINE_LOG_EVERY = 30
+# The same outline weighed in the fit's cost (_ModelFit.terms()): the mesh's
+# samples the camera would see at the pose (not those behind something), their
+# outline against the part's mask less its spill (pixels with depth that are
+# not the part's points), MODEL_OUTLINE_WEIGHT x (1 - IoU) added to the cost --
+# so a mesh off the mask and a mask the mesh leaves uncovered both cost, the
+# second of which nothing in the cost saw before (a narrowed mesh inside the
+# part's points fits all of them within the TOL). 1-IoU is at most 1, as each
+# of the cost's terms; at the weight 1 the tester narrowed 0.7 inside its
+# points costs 0.35 more, its 25 deg turn about a level axis 0.19.
+MODEL_OUTLINE_COST = True
+MODEL_OUTLINE_WEIGHT = 1.0
+# Trusted mask boxes (Server.trust_mask_boxes()). SAM2 follows a part every
+# frame, its tracked points not always; the box of its mask's depth
+# (mask_depth_box()) is the part's own box wherever the camera sees two or
+# three of its faces -- what it sees of them spans the part along all three
+# axes -- and short of it only face on. So where that box and the box the
+# reply sends (the init's box carried by the motion; before a loss, the last
+# one sent) are alike, axis by axis (box_similarity(): of their extents, each
+# the shorter over the longer, sorted, their geometric mean) by
+# MASK_TRUST_SIMILARITY or more, the mask's box is trusted: its centre and
+# axes are where the part is. Tracked, the pose is corrected to it -- a mesh
+# pose where the mesh, started there, fits the view better than the carried
+# pose by MODEL_CORRECT_MIN_GAIN, a part with no mesh outright. Lost, and
+# trusted on MASK_TRUST_LOST_BOXES frames of the last MASK_TRUST_WINDOW_S,
+# MASK_TRUST_LOST_SEC or more apart, the part is matched there (its mesh fitted from the box's ways round,
+# taken only where it fits finely; one with no mesh, the box), sent as found,
+# and the tracker started again on it there (ModularPipeline.reseed_object())
+# before the client asks for a new init (pose_client RELOCATE_LOST_FRAMES).
+MASK_TRUST_SIMILARITY = 0.85
+MASK_TRUST_LOST_BOXES = 2
+MASK_TRUST_LOST_SEC = 1.0
+# ... counted over the last MASK_TRUST_WINDOW_S, not frames running.
+MASK_TRUST_WINDOW_S = 4.0
+# Started again at most once in this many frames while still lost: a frame
+# pipelined (PIPELINE_TRACK) is stepped before the start takes.
+MASK_TRUST_RESEED_FRAMES = 3
+# A part tracked on fewer than TOPUP_MIN_POINTS registered points, its mesh
+# pose checked on the part on this frame, has points sampled afresh on its
+# mask there, at that pose (ModularPipeline.reseed_object(), top_up_points()),
+# at most once in TOPUP_EVERY_FRAMES frames: the front end's own top-up waits
+# on its map-growth gates, which a few points' noisy registration fails --
+# 593 frames, no top-up, its points 130 -> 43 -> under 3 and lost, the part
+# in view throughout (2026-12-21 live log). Below the front end's
+# reg_min_points it holds the pose (pipeline_test2.yaml).
+TOPUP_MIN_POINTS = 20
+TOPUP_EVERY_FRAMES = 5
+# A part the tracker lost, its mesh fitted, looked for again by its mesh
+# where it was last on the part (found_where_held()), at most once in
+# MASK_TRUST_RESEED_FRAMES frames: taken where the carried check finds it on
+# the part there and its outline covers its mask by FOUND_MIN_IOU or more
+# (mesh_outline_check()) -- found again, the tracker started again there,
+# whatever its mask's box (MASK_TRUST_SIMILARITY): lost so, the depth still
+# showing it where it was, its mask's box alike 0.78-0.84, it stayed lost until
+# the client sent the init again (2026-12-21).
+FOUND_MIN_IOU = 0.7
+# found_at_mask_box(): the box's ways round tried, the least turned first (a
+# box's four turns onto itself, and the near-square ends' swaps, come first);
+# and how far short of the part along an axis what is seen must be for its
+# box to be tried shifted either way along it as well.
+MASK_TRUST_WAYS = 4
+MASK_TRUST_SHIFT_MIN_M = 0.002
+# correct_to_mask_box() of a part with no mesh: its box's centre moved to the
+# mask box's only along the axes the mask box spans end to end -- its extent
+# along one within MASK_CORRECT_SEEN_SHARE of the box sent's, either way --
+# and kept along the rest (centre_on_seen_axes()). The mask box is the box of
+# the surface seen: along an axis the view shows only part of (an end hidden,
+# the part's back), or past the part (another's pixels in its mask), its
+# centre is not the part's. A rendered tester standing on an edge, its box
+# sent 8 mm off, was moved 13 mm off by the mask box's centre, its length seen
+# 168 of 194 mm (2026-12-20).
+MASK_CORRECT_SEEN_SHARE = 0.9
+# Scale-guiding mask boxes (Server.guide_scale()). A tracked part's mask box
+# not trusted (MASK_TRUST_SIMILARITY) with MASK_SCALE_MIN_SIDES or more of its
+# sides alike the box sent's by MASK_SCALE_SIDE_SIMILARITY or more (the
+# extents of each sorted, side by side the shorter over the longer:
+# side_similarities()) says the pose's size is what is off along the rest:
+# its extents, along the sent box's axes (the median of
+# its last MASK_SCALE_BOXES, guiding that many frames running), are the size
+# the pose is set to again -- a mesh's scale along each box axis the view
+# shows end to end, started there and settled on the depth (_ModelFit.polish()),
+# taken only where it fits finely and better than the size sent by
+# MODEL_CORRECT_MIN_GAIN; a part with no mesh, its box set to the mask's.
+# At most once in MASK_SCALE_EVERY_S a part.
+# (2026-12-20: was the mask box's volume within 2.0 of the box sent's, either
+# way. A box the rescales had grown past it -- a live run's sample drawn out
+# from 209 to 335 mm along its length, its mask box x0.53 the volume -- was never
+# guided again, though its width and thickness still matched the mask's.)
+MASK_SCALE_SIDE_SIMILARITY = 0.85
+MASK_SCALE_MIN_SIDES = 2
+# A mesh's side measured by its mask box (Server.rescale_mesh()): two of the
+# mask box's sides alike the mesh's (MASK_SCALE_SIDE_SIMILARITY), along the
+# mesh's box axes, and the third short of it with both its ends in view
+# (_ModelFit.ends_open()), that side starts at the mask box's,
+# about its centre, the others at the mesh's -- and again from this share
+# past it -- and the polish may grow it by this share at most, the better
+# of the two taken: the mask box falls short of a part whose ends come down
+# to its support (a rendered tester lying flat: 170 of 194 mm). Its proportions kept instead -- the median of the three
+# sides' shares, the short one outvoted as an end out of sight -- and every
+# side free, a live run's sample was drawn out from 207 to 310 mm over 1800
+# frames, its mask box 175 mm long all the while (2026-12-20).
+MASK_SCALE_MEASURED_SLACK = 0.15
+# A side is made smaller only where the camera sees the part's surface at both
+# its ends: this share or more of the mesh's surface at each (its outer
+# MODEL_END_SHARE) in view (_ModelFit.ends_shown()); else it keeps the mesh's
+# proportions. A mask box spans what the camera sees, and of a part's depth
+# away from it that is the near half: a bar's 26 mm went to 14 so, its axis
+# 5-7 mm off (2026-12-26). ends_open() does not tell: past a far side it
+# hides itself, there is no mesh point in view to ask from. On rendered parts
+# an end turned away shows 0-0.06 (the visibility cells' slack), one in view 0.13 or more.
+MASK_SCALE_END_SHOWN = 0.1
+MASK_SCALE_BOXES = 2
+MASK_SCALE_EVERY_S = 3.0
+
+
+def without_flying(keep, cam, K):
+    """`keep` less its outermost SEGMENT_EDGE_PX's flying pixels (see the
+    comment above MASK_BOX_EDGE_SPANS), and less any piece a depth jump off the main one
+    (connected_depth_foreground()). Unchanged where too little is inside."""
+    try:
+        joined = connected_depth_foreground(keep, cam[..., 2], cam) & keep
+        if joined.sum() >= MIN_BOX_POINTS:
+            keep = joined
+    except Exception:
+        pass
+    band = image_px(SEGMENT_EDGE_PX, keep.shape)
+    inner = cv2.erode(keep.astype(np.uint8), np.ones((2 * band + 1,) * 2, np.uint8)) > 0
+    if inner.sum() < MIN_BOX_POINTS:
+        return keep
+    edge = keep & ~inner
+    iy, ix = np.nonzero(inner)
+    ey, ex = np.nonzero(edge)
+    k = min(MASK_BOX_EDGE_NEIGHBOURS, len(iy))
+    dist, near = cKDTree(np.column_stack([ix, iy])).query(np.column_stack([ex, ey]), k=k)
+    # The inner surface about each edge pixel, z = a u + b v + c over its k
+    # nearest inner pixels (relative to the edge pixel, so c is the depth it
+    # predicts there), ridge-damped where they lie on a line.
+    du, dv = ix[near] - ex[:, None], iy[near] - ey[:, None]
+    z = cam[iy[near], ix[near], 2]
+    A = np.stack([du, dv, np.ones_like(du)], -1).astype(np.float64)
+    AtA = np.einsum("nki,nkj->nij", A, A) + 1e-3 * np.eye(3)
+    coef = np.linalg.solve(AtA, np.einsum("nki,nk->ni", A, z)[..., None])[..., 0]
+    span = z.mean(1) / K[0, 0]
+    # The depth's own noise, as the inner pixels lie off those surfaces.
+    fit_off = np.sqrt(np.mean((z - np.einsum("nki,ni->nk", A, coef)) ** 2, 1))
+    noise = MASK_BOX_EDGE_SIGMAS * float(np.median(fit_off))
+    allowed = MASK_BOX_EDGE_SPANS * (1.0 + dist.min(1)) * span + noise
+    flying = np.abs(cam[ey, ex, 2] - coef[:, 2]) > allowed
+    if (keep.sum() - flying.sum()) < MIN_BOX_POINTS:
+        return keep
+    out = keep.copy()
+    out[ey[flying], ex[flying]] = False
+    return out
+
+
+def mask_depth_box(mask, metres, K, axes=None):
+    """fit_box() of the mask's depth points less its flying pixels
+    (without_flying()), its extent between the MASK_BOX_TRIM_PERCENT and
+    100 - MASK_BOX_TRIM_PERCENT percentiles of the points along each axis
+    rather than their ends, which the depth's noise moves frame to frame.
+
+    `axes` (3 x 3, columns the box's axes in the camera frame; MASK_BOX_AXES),
+    where given, are the box's axes: only its extent and centre are measured
+    along them. Else they are min_obb()'s of the points."""
+    view = observe(mask, metres, K)
+    if view is None:
+        return None
+    cam, mask, keep, _, note = view
+    keep = without_flying(keep, cam, K)
+    if keep.sum() < MIN_BOX_POINTS:
+        return None
+    points = cam[keep]
+    R = fixed_axes(axes)
+    if R is None:
+        R, _, _ = min_obb(points)
+    proj = points @ R
+    lo, hi = np.percentile(proj, [MASK_BOX_TRIM_PERCENT, 100 - MASK_BOX_TRIM_PERCENT], axis=0)
+    T = np.eye(4)
+    T[:3, :3], T[:3, 3] = R, R @ ((lo + hi) / 2)
+    return T, hi - lo, f"{int(keep.sum())} of {int(mask.sum())} mask px, {note}"
+
+
+def fixed_axes(axes):
+    """`axes` (3 x 3, columns a box's axes) as the nearest rotation, or None
+    for None or any not finite or degenerate (mask_depth_box())."""
+    if axes is None:
+        return None
+    A = np.asarray(axes, dtype=np.float64)
+    if A.shape != (3, 3) or not np.isfinite(A).all():
+        return None
+    U, sv, Vt = np.linalg.svd(A)
+    if sv.min() < 1e-6:
+        return None
+    R = U @ Vt
+    if np.linalg.det(R) < 0:
+        R = U @ np.diag([1.0, 1.0, -1.0]) @ Vt
+    return R
+
+
+def depth_boxes(masks, metres, K, axes=None):
+    """mask_depth_box() of each mask, as {"pose", "extent", "corners"} (box_in_camera()'s
+    keys), None for one with too few depth points (Server.mask_bboxes()).
+    `axes`: per mask, its box's axes (mask_depth_box()) or None."""
+    out = []
+    for index, mask in enumerate(masks):
+        along = axes[index] if axes is not None and index < len(axes) else None
+        fitted = mask_depth_box(mask, metres, K, along) if mask.sum() >= MIN_BOX_POINTS else None
+        if fitted is None:
+            out.append(None)
+            continue
+        T, extent, _ = fitted
+        extent = np.asarray(extent, dtype=np.float64)
+        corners = (_CORNER_SIGNS * 0.5 * extent) @ T[:3, :3].T + T[:3, 3]
+        out.append({"pose": T.tolist(), "extent": extent.tolist(), "corners": corners.tolist()})
+    return out
+
+
+def smoothed_box(kept, index, T, extent):
+    """Box `index` (`T`, `extent`) smoothed on its history `kept` ({index:
+    {"extents", "R"}}, updated): its axes put in the order and sense of the
+    box before it they lie along, its extent the median of its last
+    MASK_BOX_SMOOTH_BOXES; begun again where its axes lie
+    MASK_BOX_SMOOTH_MAX_DEG or more off the last's (Server.smooth_mask_boxes())."""
+    T = np.array(T, dtype=np.float64)
+    R, extent = T[:3, :3], np.asarray(extent, dtype=np.float64)
+    last = kept.get(index)
+    if last is not None:
+        dots = last["R"].T @ R               # [old axis, new axis]
+        order = max(itertools.permutations(range(3)),
+                    key=lambda p: sum(abs(dots[p[j], j]) for j in range(3)))
+        matched = np.array([abs(dots[order[j], j]) for j in range(3)])
+        if matched.min() >= np.cos(np.radians(MASK_BOX_SMOOTH_MAX_DEG)):
+            Rn, en = np.empty((3, 3)), np.empty(3)
+            for j in range(3):
+                Rn[:, order[j]] = R[:, j] * np.sign(dots[order[j], j])
+                en[order[j]] = extent[j]
+            R, extent = Rn, en
+            last["extents"].append(extent)
+        else:
+            last = None
+    if last is None:
+        last = kept[index] = {"extents": collections.deque([extent], maxlen=MASK_BOX_SMOOTH_BOXES)}
+    last["R"] = R
+    T[:3, :3] = R
+    return T, np.median(np.array(last["extents"]), axis=0)
+
+
+def box_similarity(extent_a, extent_b):
+    """How alike two boxes are, axis by axis, in [0, 1]: of their extents,
+    sorted, each the shorter over the longer, their geometric mean; 0 for
+    any not finite and positive (MASK_TRUST_SIMILARITY)."""
+    a, b = np.sort(np.abs(np.asarray(extent_a, np.float64))), np.sort(np.abs(np.asarray(extent_b, np.float64)))
+    if a.shape != (3,) or b.shape != (3,) or not (np.isfinite(a).all() and np.isfinite(b).all()) \
+            or a.min() <= 0 or b.min() <= 0:
+        return 0.0
+    return float(np.prod(np.minimum(a, b) / np.maximum(a, b)) ** (1.0 / 3.0))
+
+
+def side_similarities(extent_a, extent_b):
+    """box_similarity()'s three ratios before their mean: of the two boxes'
+    extents, sorted, each side the shorter over the longer, shortest side
+    first; zeros for any not finite and positive (MASK_SCALE_SIDE_SIMILARITY)."""
+    a, b = np.sort(np.abs(np.asarray(extent_a, np.float64))), np.sort(np.abs(np.asarray(extent_b, np.float64)))
+    if a.shape != (3,) or b.shape != (3,) or not (np.isfinite(a).all() and np.isfinite(b).all()) \
+            or a.min() <= 0 or b.min() <= 0:
+        return np.zeros(3)
+    return np.minimum(a, b) / np.maximum(a, b)
+
+
+# The 24 turns of a box onto itself and its other orders: each axis onto
+# another, either way, right-handed.
+_BOX_TURNS = [M for M in (np.eye(3)[list(order)].T * np.array(signs, np.float64)
+                          for order in itertools.permutations(range(3))
+                          for signs in itertools.product((1, -1), repeat=3))
+              if np.linalg.det(M) > 0]
+
+
+def centre_on_seen_axes(T_ref, extent_ref, T_box, seen):
+    """`T_box` (a mask box aligned to the box `T_ref`, `extent_ref`:
+    aligned_mask_boxes()) with its centre as T_ref's along each of T_ref's axes
+    its extent `seen` (along those axes) does not span end to end
+    (MASK_CORRECT_SEEN_SHARE); (that pose, which axes it moved along)."""
+    T_ref = np.asarray(T_ref, np.float64)
+    R, c = T_ref[:3, :3], T_ref[:3, 3]
+    sent = np.abs(np.asarray(extent_ref, np.float64))
+    ratio = np.abs(np.asarray(seen, np.float64)) / np.maximum(sent, 1e-12)
+    spans = (ratio >= MASK_CORRECT_SEEN_SHARE) & (ratio <= 1.0 / MASK_CORRECT_SEEN_SHARE)
+    out = np.array(T_box, dtype=np.float64)
+    shift = R.T @ (out[:3, 3] - c)
+    out[:3, 3] = c + R @ np.where(spans, shift, 0.0)
+    return out, spans
+
+
+def aligned_mask_boxes(T_mask, extent_mask, T_ref, extent_ref, similarity=None):
+    """The mask's box (`T_mask`, `extent_mask`) with its axes put as the
+    reference box's (`T_ref`, `extent_ref`: axis j the one of `extent_ref[j]`):
+    [(pose, similarity of the extents axis by axis, turn from T_ref in deg,
+    extent along its axes)]
+    of those orders and senses whose extents match the reference's by
+    `similarity` or more, the least turned from it first. Its centre the
+    mask box's. `similarity`: MASK_TRUST_SIMILARITY where None."""
+    similarity = MASK_TRUST_SIMILARITY if similarity is None else similarity
+    R0 = np.asarray(T_mask, np.float64)[:3, :3].copy()
+    if np.linalg.det(R0) < 0:
+        R0[:, 2] = -R0[:, 2]
+    em = np.abs(np.asarray(extent_mask, np.float64))
+    er = np.abs(np.asarray(extent_ref, np.float64))
+    Rr = np.asarray(T_ref, np.float64)[:3, :3]
+    out = []
+    for P in _BOX_TURNS:
+        e = np.abs(P).T @ em
+        sim = float(np.prod(np.minimum(e, er) / np.maximum(np.maximum(e, er), 1e-12)) ** (1.0 / 3.0))
+        if sim < similarity:
+            continue
+        R = R0 @ P
+        turn = float(np.degrees(np.arccos(np.clip((np.trace(Rr.T @ R) - 1.0) / 2.0, -1.0, 1.0))))
+        T = np.eye(4)
+        T[:3, :3], T[:3, 3] = R, np.asarray(T_mask, np.float64)[:3, 3]
+        out.append((T, sim, turn, e))
+    out.sort(key=lambda item: item[2])
+    return out
+
+
+def mask_box_starts(T, seen, extent):
+    """Where to start a mesh from a mask's box `T` (aligned_mask_boxes()),
+    `seen` its extent along its axes and `extent` the part's: there, and --
+    where what is seen falls short of the part along an axis by
+    2 x MASK_TRUST_SHIFT_MIN_M or more (an end out of sight), its centre then
+    up to half that off the part's -- shifted that half either way along the
+    axis it falls shortest on."""
+    short = np.maximum(np.abs(np.asarray(extent, np.float64)) - np.asarray(seen, np.float64), 0.0) / 2
+    starts = [np.asarray(T, np.float64)]
+    j = int(np.argmax(short))
+    if short[j] > MASK_TRUST_SHIFT_MIN_M:
+        for sign in (1.0, -1.0):
+            S = starts[0].copy()
+            S[:3, 3] += sign * short[j] * S[:3, j]
+            starts.append(S)
+    return starts
+
+
 # Model fitting. A mesh point is judged by what the camera sees along its line
 # of sight, so an occluded part costs nothing while a wrong pose still does:
 #
@@ -849,6 +1243,108 @@ MODEL_POLISH_STEPS_SCALE = (0.02, 0.01, 0.005, 0.0025)
 MODEL_POLISH_ROUNDS = 6
 # A move must lower the cost this much: less is the depth noise talking.
 MODEL_POLISH_MIN_GAIN = 0.002
+# Then the outline (_ModelFit.silhouette_refine()): the depth leaves a pose
+# loose where the part shows it little -- a dark part's edges come with no
+# depth, a part standing up shows the camera two faces -- and the cost above
+# saw the mask only as where mesh points may not be (grown by
+# MODEL_MASK_GROW_PX), not as what the mesh must cover: a real tester's fit
+# stood a few degrees and pixels off its own edges, and every way round
+# offered for it with it (2026-12-19). So the mesh's silhouette, its samples
+# splatted and closed, is moved onto the SAM2 mask's: the mean of the two
+# outlines' distances each to the other (a pixel's capped at
+# MODEL_SILHOUETTE_TRUNC_PX), without where something nearer hides the part,
+# weighed with the fit's own cost (MODEL_SILHOUETTE_COST_PER_PX) and descended
+# together: turns about the mesh's box axes, moves across and along the line
+# of sight, and stretches along the box axes the camera sees across, each
+# about the face toward the camera. The depth alone fits a dark part small:
+# its edges' points missing, the rendered tester came out 20 % under its
+# size, and no turn or move then brings its outline onto the mask's without
+# pulling it off its depth. Coarse to fine, at most MODEL_SILHOUETTE_MAX_DEG
+# / MODEL_SILHOUETTE_MAX_PX / MODEL_SILHOUETTE_MAX_STRETCH from the fit: a
+# refinement, never another way round. Taken, on every point, where it
+# brings the outlines MODEL_SILHOUETTE_MIN_GAIN_PX closer, lowers the two
+# weighed together, raises the fit's own cost by no more than the depth's
+# noise (MODEL_TURN_COST_SLACK) and does not worsen its verdict; else half of
+# it so, else none of it. A mesh off its part (MESH_ERROR_P95) leaves its
+# outline off by that much wherever it is put.
+MODEL_SILHOUETTE_STEPS_PX = (4.0, 2.0, 1.0, 0.5)
+MODEL_SILHOUETTE_STEPS_DEG = (4.0, 2.0, 1.0, 0.5)
+MODEL_SILHOUETTE_ROUNDS = 6
+MODEL_SILHOUETTE_MAX_DEG = 6.0
+MODEL_SILHOUETTE_MAX_PX = 10.0
+MODEL_SILHOUETTE_TRUNC_PX = 12.0
+MODEL_SILHOUETTE_MIN_GAIN_PX = 0.3
+# The outline and the depth weighed together: a pixel of outline against this
+# much of the fit's cost (a sum of three saturated means, 0.2-0.3 on a fine
+# fit, its noise MODEL_TURN_COST_SLACK).
+MODEL_SILHOUETTE_COST_PER_PX = 0.06
+# Scale steps along a box axis the camera sees across (one turned from its
+# line of sight by more than acos(MODEL_SILHOUETTE_ACROSS_COS)), at most
+# MODEL_SILHOUETTE_MAX_STRETCH from the fit's either way.
+MODEL_SILHOUETTE_STEPS_SCALE = (0.04, 0.02, 0.01, 0.005)
+MODEL_SILHOUETTE_ACROSS_COS = 0.8
+MODEL_SILHOUETTE_MAX_STRETCH = 0.3
+
+# The mesh's colours against the frame's: the RGB side of the fit. A mesh sent
+# with its texture (meta["models"][i]["texture"]: UVs and the image) or its
+# vertices' colours is sampled densely (PHOTO_SAMPLES). At a pose, the samples
+# the camera sees on the part (in front, at the depth seen there within a
+# TOL, in the mask, not at a grazing angle: PHOTO_GRAZING_COS) predict the
+# frame (photo_predict()): the texture is the part's own colour and the frame
+# shows it times the light, so each face -- the samples by the box axis their
+# normal is nearest -- takes the light's gain the frame shows on it, the whole
+# a colour cast; spread over the pixels and put through the same band-pass as
+# the frame (PHOTO_BANDS: a fine band and a coarse one, the fine sharp, gone
+# 4 px off, the coarse holding further), both are set against each other on
+# the mask's pixels -- the same for every pose of the fit:
+#   * photo_score(): their normalised cross-correlation per channel, weighted
+#     by the frame's own spread in it, the bands averaged: about 0.8 where the
+#     pattern lies where the pose puts it, about 0.1 a way round off, on a
+#     synthetic label on the tester (2026-12-19).
+#   * photo_compare(): of two poses, on the pixels their predictions differ
+#     on (PHOTO_MIN_TEXTURE or more), each one's residual, its gain per
+#     channel fitted on the whole mask, as a share of the frame's there: a
+#     pattern one predicts that is not there counts against it as one there
+#     that it does not predict. 0.14-0.21 the true pose's, 0.64-1.0 the
+#     ways round's, on that label.
+# Under PHOTO_MIN_POINTS samples seen, or a mesh whose pattern spreads under
+# PHOTO_MIN_TEXTURE (L*a*b*) about its local mean, the colours say nothing.
+# Used:
+#   * settle_turns(): of the ways round the depth cannot tell apart
+#     (MODEL_TURN_COST_SLACK), the best scored (PHOTO_MIN_SCORE or more) takes
+#     out of doubt those it beats by PHOTO_DECIDE_MARGIN (their residuals'
+#     difference over the larger) -- kept by the binding as unlikely, for the
+#     views to bring back -- and is published where the published one is
+#     among them.
+#   * Binding: each frame, a pair of ways round whose residuals differ by
+#     PHOTO_VOTE_MARGIN has a vote for the lesser, the better scored
+#     PHOTO_MIN_SCORE or more.
+#   * silhouette_refine(): the score, PHOTO_REFINE_WEIGHT a unit, joins the
+#     outline and the depth's cost (PHOTO_SEARCH_SAMPLES of the samples while
+#     searching, all to judge); a move that gains PHOTO_REFINE_MIN_GAIN of it
+#     is taken as one that gains on the outline is.
+# Not in the search (run()), nor where the depth refuses a pose: tried in the
+# order of cost less a tenth of the score, the search took another start on
+# the tester standing, its size measured 4 % short, 4.7 mm off where it was
+# 1.2; and a dark part's edges lost to the depth can refuse the true pose, its
+# colours' score 0.80 against 0.13 (2026-12-19).
+PHOTO_SAMPLES = 12000
+PHOTO_SEARCH_SAMPLES = 4000
+PHOTO_HP_SIGMA_SPACINGS = 2.0
+# The bands compared, (inner, outer) Gaussian sigmas in sample spacings (0:
+# none): each the colour smoothed by the inner less it smoothed by the outer.
+PHOTO_BANDS = ((0.0, 2.0), (3.0, 7.0))
+PHOTO_GRAZING_COS = 0.3
+PHOTO_MIN_POINTS = 150
+PHOTO_MIN_TEXTURE = 2.0
+PHOTO_MIN_SCORE = 0.2
+PHOTO_DECIDE_MARGIN = 0.3
+PHOTO_VOTE_MARGIN = 0.2
+PHOTO_COMPARE_MIN_PX = 40
+PHOTO_REFINE_WEIGHT = 0.1
+PHOTO_REFINE_MIN_GAIN = 0.03
+# The largest side a mesh's texture is used at (decode_models()).
+PHOTO_TEXTURE_MAX_PX = 2048
 # The mesh gives the part's shape, not its size: a demonstration's
 # reconstruction comes out at whatever size it does -- ring_insertion's bar
 # at about twice the simulated bar, pick_placement's tester and sample at
@@ -1267,6 +1763,25 @@ MODEL_CORRECT_MIN_GAIN = 0.002
 # centre moves its far points by sin(it) of half its diagonal (correct_max_m()),
 # so a correction is no refinement by either measure alike, at any size.
 MODEL_CORRECT_MAX_DEG = 10.0
+# A way round ruled out (Binding: by the person, the robot, the evidence)
+# holds while the part is tracked from frame to frame: the tracker's motion
+# can turn a part near alike under that turn onto it between two frames (its
+# points sparse or on a line, the jump guard's limit a half turn at a frame
+# a second), and the carried mesh, as alike on the depth that way round, is
+# not off the part for it. So where the pose to send is turned from where
+# the part was last on it (still_motions) by a ruled-out turn, and the view
+# cannot tell the two apart (MODEL_TURN_COST_SLACK), that turn is undone
+# (undo_ruled_turn()). Only while tracked through: since the last frame the
+# fit was on the part, not lost, and no more than LOCK_CONTINUITY_MAX_GAP_S
+# ago. After a loss the part may really have turned so -- a part turned over
+# fast, out of the tracker's sight -- and the tracker's points, found again,
+# say so better than the depth: the pose is sent as tracked -- not held
+# where the part was last on it for fitting the view better by less than
+# MODEL_TURN_COST_SLACK (keeps_tracked_turn()), the depth's noise, which on
+# a rendered bar favoured either way round by 0.007-0.010 -- and the way
+# round it would be undone to is in doubt again (Binding.reopen()), for the
+# views' evidence, else the person, to settle.
+LOCK_CONTINUITY_MAX_GAP_S = 3.0
 
 
 # The surface seen of each object, kept in its frame at the init frame: every
@@ -1802,6 +2317,25 @@ MODEL_MAX_PENETRATION = 0.1
 # these it is published as a coarse fit, marked so, for the Agent to use as a
 # prior and measure the rest; below them the mesh does not fit at all.
 MODEL_COARSE_MIN_FITNESS = 0.6
+# A fit, fine or coarse, explains at least this share of the view's points of
+# the part -- the mask's depth points less its spill (connected_depth_foreground())
+# but before any cut by the part's size (terms()["cover"]). Fitness alone is
+# over the points kept: a live tester's view cut to a remembered size, 540 of
+# its 7511 points, had a fitness of 0.98 for a mesh a third of its size
+# (2026-12-20). Below MODEL_COARSE_MIN_FITNESS, so that where nothing is cut
+# (cover = fitness) it refuses nothing the fitness does not.
+MODEL_MIN_COVER = 0.5
+# The view's points are cut by the part's size only where this view shows it
+# (located), not by a size remembered (known_shape, scale_hint): those only
+# start the search. The live tester above: one wrong fit 17 x 7 x 3 mm,
+# remembered, cut every init's view after to its size, fitted small, and
+# remembered again. False: cut by any, as before.
+OBS_CUT_BY_VIEW_ONLY = True
+# The shapes measured of each mesh (known_scales) are forgotten on each init:
+# a new click is a new measurement, not one bound to the last's (the live tester
+# above, clicked again and again, kept its remembered size). False: kept
+# across inits for the server's life, as before.
+KNOWN_SCALES_PER_INIT = True
 MODEL_COARSE_MAX_CONTRADICTION = 0.25
 MODEL_COARSE_MAX_PENETRATION = 0.2
 # A candidate must also explain the observation's extent: a good fit to a
@@ -1889,9 +2423,16 @@ def _box_turns(points, box, extent, tri, area, sides=MODEL_DOUBT_SIDES):
     return out, same
 
 
-def _without_fragments(v, f):
+def _without_fragments(v, f, with_index=False):
     """`f` less the faces of loose fragments (MODEL_FRAGMENT_GAP), itself where
-    there are none. Its own draw: a mesh with none samples as it would."""
+    there are none. Its own draw: a mesh with none samples as it would.
+    `with_index`: (faces, the kept faces' indices into `f`)."""
+    if with_index:
+        kept = _without_fragments(v, f)
+        if len(kept) == len(f):
+            return f, np.arange(len(f))
+        lookup = {tuple(row): i for i, row in enumerate(np.asarray(f).tolist())}
+        return kept, np.array([lookup[tuple(row)] for row in kept.tolist()], np.int64)
     rng = np.random.default_rng(0)
     tri = v[f]
     area = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
@@ -1913,6 +2454,80 @@ def _without_fragments(v, f):
     return f[keep[labels[tree.query(tri.mean(1))[1]]]]
 
 
+def _photo_samples(v, f, face_index, colours=None, texture=None):
+    """The mesh's colour samples for photo_score() (see PHOTO_SAMPLES), or
+    None where it has no colours or its pattern is too plain: {"points",
+    "normals" (mesh frame), "hp" (CIELAB less the neighbours' Gaussian mean,
+    NaN where the texture has none), "valid", "spacing", "sigma" (mesh
+    units), "spread" (per channel)}. `face_index`: each of `f`'s faces' index
+    into the faces `texture`'s UVs are of; `texture`: (UVs (faces, 3, 2),
+    RGB image uint8)."""
+    if colours is None and texture is None:
+        return None
+    rng = np.random.default_rng(1)
+    tri = v[f]
+    cross = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    double_area = np.linalg.norm(cross, axis=1)
+    if double_area.sum() <= 0:
+        return None
+    n = PHOTO_SAMPLES
+    face = rng.choice(len(f), n, p=double_area / double_area.sum())
+    r1, r2 = np.sqrt(rng.random(n)), rng.random(n)
+    bary = np.column_stack([1 - r1, r1 * (1 - r2), r1 * r2])
+    points = np.einsum("ni,nij->nj", bary, tri[face])
+    normals = cross[face] / np.maximum(double_area[face, None], 1e-15)
+    if texture is not None:
+        uvs, image = texture
+        uv = np.einsum("ni,nij->nj", bary, np.asarray(uvs, np.float64)[face_index[face]])
+        valid = np.isfinite(uv).all(1)
+        h, w = image.shape[:2]
+        uv = np.where(valid[:, None], uv, 0.0)
+        # OBJ's v runs up the image; a UV off [0, 1] repeats the texture.
+        x = (np.mod(uv[:, 0], 1.0) * (w - 1)).astype(np.float32)
+        y = ((1.0 - np.mod(uv[:, 1], 1.0)) * (h - 1)).astype(np.float32)
+        rgb = cv2.remap(np.asarray(image, np.float32), x[None], y[None], cv2.INTER_LINEAR,
+                        borderMode=cv2.BORDER_REFLECT)[0]
+    else:
+        rgb = np.einsum("ni,nij->nj", bary, np.asarray(colours, np.float64).reshape(-1, 3)[f[face]])
+        valid = np.ones(n, bool)
+    lab = cv2.cvtColor((np.asarray(rgb, np.float32) / 255.0)[:, None], cv2.COLOR_RGB2LAB)[:, 0].astype(np.float64)
+    spacing = float(np.sqrt(double_area.sum() / 2 / n))
+    idx = np.flatnonzero(valid)
+    if len(idx) < PHOTO_MIN_POINTS:
+        return None
+    # The finest level's Gaussian over the neighbours; a coarser one as it
+    # applied again, sigma growing as the root of the times.
+    sigma = PHOTO_HP_SIGMA_SPACINGS * spacing
+    tree = cKDTree(points[idx])
+    D = tree.sparse_distance_matrix(tree, 2.5 * sigma, output_type="coo_matrix")
+    W = coo_matrix((np.exp(-0.5 * (D.data / sigma) ** 2), (D.row, D.col)), shape=(len(idx),) * 2).tocsr()
+    W = W + identity(len(idx), format="csr")        # itself, at distance 0 (not stored)
+    W = W.multiply(1.0 / np.asarray(W.sum(1))).tocsr()
+    hp = np.full((len(PHOTO_BANDS), n, 3), np.nan)
+    sigmas = []
+    smoothed = {0: lab[idx]}
+
+    def smooth(times):
+        if times not in smoothed:
+            below = max(k for k in smoothed if k < times)
+            out = smoothed[below]
+            for _ in range(times - below):
+                out = W @ out
+            smoothed[times] = out
+        return smoothed[times]
+
+    times_of = lambda spacings: 0 if spacings <= 0 else max(1, int(round((spacings / PHOTO_HP_SIGMA_SPACINGS) ** 2)))
+    for level, (inner, outer) in enumerate(PHOTO_BANDS):
+        a, b = times_of(inner), times_of(outer)
+        hp[level, idx] = smooth(a) - smooth(b)
+        sigmas.append((PHOTO_HP_SIGMA_SPACINGS * np.sqrt(a) * spacing, PHOTO_HP_SIGMA_SPACINGS * np.sqrt(b) * spacing))
+    spread = np.std(hp[0, idx], axis=0)
+    if spread.max() < PHOTO_MIN_TEXTURE:
+        return None
+    return {"points": points, "normals": normals, "hp": hp, "valid": valid, "spacing": spacing,
+            "sigmas": sigmas, "spread": spread, "rgb": np.asarray(rgb, np.float32) / 255.0}
+
+
 class ObjectModel:
     """A mesh reduced to what the fit needs, in the mesh's frame and metres:
     surface samples with their normals, and the mesh's own minimal box."""
@@ -1927,7 +2542,8 @@ class ObjectModel:
         long_k = int(np.argmax(self.extent))
         self.ends_alike = any(P[long_k, long_k] < 0 for P in self.box_same)
 
-    def __init__(self, vertices, faces, rng=None, colours=None, unit=1.0, stretch_max=MODEL_STRETCH_MAX):
+    def __init__(self, vertices, faces, rng=None, colours=None, unit=1.0, stretch_max=MODEL_STRETCH_MAX,
+                 texture=None):
         # Metres a unit of the mesh's (meta["models"][i]["unit_m"]): a mesh at
         # its part's size is at scale `unit` -- 1 for one in metres, 0.001 in
         # millimetres; nothing else here is in the mesh's units but the
@@ -1947,7 +2563,7 @@ class ObjectModel:
         if f.min() < 0 or f.max() >= len(v):
             raise ValueError("face index out of range")
         whole = f
-        f = _without_fragments(v, f)
+        f, kept_faces = _without_fragments(v, f, with_index=True)
         # Only for what the box is said to be: None where the mesh's own vertices are.
         self.kept_vertices = None if len(f) == len(whole) else v[np.unique(f)]
         tri = v[f]
@@ -1978,6 +2594,12 @@ class ObjectModel:
                    + (r1 * r2)[:, None] * rgb[:, 2])
             self.lab = cv2.cvtColor(rgb.astype(np.float32)[:, None], cv2.COLOR_RGB2LAB)[:, 0].astype(np.float64)
             self.chroma_tree = cKDTree(self.lab[:, 1:])
+        # The texture's (or the vertices') colours, sampled for photo_score().
+        try:
+            self.photo = _photo_samples(v, f, kept_faces, colours, texture)
+        except Exception as exc:
+            print(f"[server] mesh colours unusable for the fit ({type(exc).__name__}: {exc})", flush=True)
+            self.photo = None
         # Only the line a normal lies on is used, never which way it points: a
         # reconstructed mesh's faces are not reliably wound one way.
         self.normals = cross[face] / np.maximum(double_area[face, None], 1e-15)
@@ -2324,6 +2946,10 @@ class _ModelFit:
         cam, mask, keep, plane, _ = view
         self.lab = (None if image is None or model.lab is None else
                     cv2.cvtColor(np.asarray(image, np.float32) / 255.0, cv2.COLOR_RGB2LAB).astype(np.float64))
+        # The frame's RGB for photo_score(), where the mesh has colours to set against it.
+        self.image = (None if image is None or getattr(model, "photo", None) is None
+                      or np.asarray(image).shape[:2] != mask.shape else np.asarray(image))
+        self._photo_images = {}
         self.scale_hint = scale_hint
         self.stretch_wanted = False           # see MODEL_STRETCH_MIN_GAIN        # The part's shape measured on earlier views (MODEL_KNOWN_SHAPE_MIN_GAIN).
         self.known_shape = None if known_shape is None else np.asarray(known_shape, np.float64).reshape(3)
@@ -2349,17 +2975,19 @@ class _ModelFit:
             # No support to show it (a part held up, a box round it): on the part.
             sigma = image_noise(self.depth, mask)
         self.sigma = sigma
-        # The part's size where it is known: the shape an earlier view measured,
-        # else the scale it was located at, else the scale the other parts give
-        # (scale_hint).
+        # The part's size where this view shows it: the scale it was located at
+        # on it. Not a size remembered -- the shape an earlier fit measured
+        # (known_shape), nor the scale_hint made of it or of the other parts:
+        # those start the search only (OBS_CUT_BY_VIEW_ONLY).
         diagonal = None
-        if self.known_shape is not None:
-            diagonal = float(np.linalg.norm(model.extent * self.known_shape))
-        elif located is not None:
+        if located is not None:
             # The scale, along its box axes, the part was located at on this view.
             diagonal = float(np.linalg.norm(model.extent * np.broadcast_to(np.asarray(located, np.float64), (3,))))
-        elif scale_hint is not None:
-            diagonal = float(np.linalg.norm(model.extent)) * float(np.mean(scale_hint))
+        elif not OBS_CUT_BY_VIEW_ONLY:
+            if self.known_shape is not None:
+                diagonal = float(np.linalg.norm(model.extent * self.known_shape))
+            elif scale_hint is not None:
+                diagonal = float(np.linalg.norm(model.extent)) * float(np.mean(scale_hint))
         # The sensor's part of the TOL first: what is the part's, and so its
         # size, is cut with it -- the mask's spill, far off, is no size of it.
         self.tol = max(TOL_SIGMAS * (sigma or 0.0), pixel_tol(self.depth[mask], K))
@@ -2397,12 +3025,22 @@ class _ModelFit:
         # 370 mm long, joined it in depth and was fitted as its (2026-11-17).
         # The middle is the kept points' median, inside the part where most
         # of them are its.
+        # The view's points before that cut, for the share of them the fit
+        # explains (MODEL_MIN_COVER).
+        uncut = int(obs_mask.sum())
+        # The part's mask for its outline (MODEL_OUTLINE_COST), less its spill:
+        # pixels with depth that are not the part's points (the support, the
+        # room behind); those without depth are kept.
+        step = MODEL_OUTLINE_STEP
+        self.outline_mask = (mask & ~((self.depth > 0) & ~obs_mask))[::step, ::step]
+        self.outline_px = int(np.count_nonzero(self.outline_mask))
         if diagonal is not None and obs_mask.sum() >= MIN_BOX_POINTS:
             middle = np.median(cam[obs_mask], axis=0)
             near = np.linalg.norm(cam - middle, axis=-1) <= diagonal
             if (obs_mask & near).sum() >= MIN_BOX_POINTS and np.any(obs_mask & ~near):
                 obs_mask = obs_mask & near
         obs = cam[obs_mask]
+        self.obs_share = len(obs) / max(uncut, 1)
         # Then the mesh's part, of the part's size as what was kept shows it:
         # at most that, until the fit shows how far off its part the mesh is
         # (narrow_tol()).
@@ -2647,6 +3285,19 @@ class _ModelFit:
                     out[k] = False
         return out
 
+    def ends_shown(self, R, t, scale):
+        """Per mesh box axis, whether the mesh's own surface at both its ends
+        is turned to the camera, not behind the rest of it; see
+        MASK_SCALE_END_SHOWN."""
+        P = self.model.points @ (R @ self.linear(scale)).T + t
+        seen = _seen_from_camera(P, self.K, _overall(scale) * self.model.spacing, self.depth.shape)
+        out = np.zeros(3, bool)
+        for k in range(3):
+            along = P @ (R @ self.model.box[:3, k])
+            lo, hi = np.quantile(along, [MODEL_END_SHARE, 1 - MODEL_END_SHARE])
+            out[k] = min(seen[along <= lo].mean(), seen[along >= hi].mean()) >= MASK_SCALE_END_SHOWN
+        return out
+
     def ends_stop(self, R, t, scale):
         """Per mesh box axis, per end (-axis, +axis), whether just past it
         the view shows the part stopping there (as ends_open(), end by end;
@@ -2783,6 +3434,165 @@ class _ModelFit:
         off = self.model.chroma_tree.query(self.lab[v[on], u[on], 1:])[0]
         return float(np.mean(off > LOCATE_COLOUR_DELTA))
 
+    def _photo_band(self, image, weight, inner_px, outer_px):
+        """`image`'s band (PHOTO_BANDS): its Gaussian mean at `inner_px` (none
+        at 0) less that at `outer_px`, each over `weight` alone (normalised
+        convolution, so what is outside does not bleed in)."""
+        def mean(sig):
+            if sig <= 0:
+                return image
+            blur = lambda a: cv2.GaussianBlur(a, (0, 0), max(sig, 0.5), borderType=cv2.BORDER_REPLICATE)
+            wsum = np.maximum(blur(weight), 1e-3)
+            return np.stack([blur(image[..., c] * weight) for c in range(3)], -1) / wsum[..., None]
+        return mean(inner_px) - mean(outer_px)
+
+    def _photo_frame(self):
+        """The frame's crop for photo_predict(): (RGB 0-1, CIELAB, mask, x0, y0, to_px at scale 1)."""
+        if getattr(self, "_photo_crop", None) is None:
+            h, w = self.mask.shape
+            rows, cols = np.flatnonzero(self.mask.any(1)), np.flatnonzero(self.mask.any(0))
+            grow = 8
+            y0, y1 = max(0, rows[0] - grow), min(h, rows[-1] + grow + 1)
+            x0, x1 = max(0, cols[0] - grow), min(w, cols[-1] + grow + 1)
+            rgb = np.asarray(self.image[y0:y1, x0:x1], np.float32) / 255.0
+            # One span for every pose of the fit: the part's depth as the mask
+            # sees it, so all are set against the same pixels, smoothed alike.
+            z = float(np.median(self.depth[self.mask & (self.depth > 0)]))
+            self._photo_crop = (rgb, cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB), self.mask[y0:y1, x0:x1], x0, y0,
+                                self.K[0, 0] / max(z, 1e-6))
+        return self._photo_crop
+
+    def photo_predict(self, scale, R, t, n=None):
+        """The frame's colours as the mesh's would make them at this pose (see
+        PHOTO_SAMPLES), and the frame's, per band: {"bands": [(predicted,
+        frame's) on the mask's pixels], "covered" (which of them the samples
+        cover), "seen"}; None where the view or the mesh tells nothing.
+
+        The texture's colour is the part's own; the frame's is it times the
+        light. So each face the samples lie on -- by the box axis its normal
+        is nearest -- takes the light's gain the frame shows on it (the
+        median ratio of their luminance), and the whole a colour cast per
+        channel; the samples so lit are spread over the pixels they fall on,
+        and both images then go through the same band-pass, the frame's over
+        the mask, the prediction's over what its samples cover."""
+        photo = getattr(self.model, "photo", None)
+        if photo is None or self.image is None:
+            return None
+        n = PHOTO_SAMPLES if n is None else n
+        M = self.linear(scale)
+        X = photo["points"][:n] @ (R @ M).T + t
+        Nm = photo["normals"][:n] @ np.linalg.inv(M)
+        Nm = (Nm / np.maximum(np.linalg.norm(Nm, axis=1, keepdims=True), 1e-15)) @ R.T
+        rays = X / np.maximum(np.linalg.norm(X, axis=1, keepdims=True), 1e-12)
+        facing = np.abs(np.sum(Nm * rays, axis=1)) >= PHOTO_GRAZING_COS
+        seen = _seen_from_camera(X, self.K, _overall(scale) * photo["spacing"], self.depth.shape)
+        idx, u, v, d = self.lines_of_sight(X, seen & facing & photo["valid"][:n])
+        on = (d > 0) & (np.abs(d - X[idx, 2]) <= self.tol) & self.mask[v, u]
+        idx = idx[on]
+        if len(idx) < PHOTO_MIN_POINTS:
+            return None
+        rgb, lab, mask, x0, y0, to_px1 = self._photo_frame()
+        h, w = mask.shape
+        to_px = _overall(scale) * to_px1
+        uv = _pixels(X[idx], self.K) - [x0, y0]
+        observed = cv2.remap(rgb, uv[:, 0].astype(np.float32)[None], uv[:, 1].astype(np.float32)[None],
+                             cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)[0].astype(np.float64)
+        own = photo["rgb"][idx].astype(np.float64)
+        luma = np.array([0.299, 0.587, 0.114])
+        cast = np.median(observed, 0) / np.maximum(np.median(own, 0), 1e-3)
+        cast = np.clip(cast / max(float(cast @ luma), 1e-6), 0.5, 2.0)
+        lit = own * cast
+        face = np.argmax(np.abs(Nm[idx] @ (R @ self.model.box[:3, :3])), axis=1)
+        everywhere = float(np.median(observed @ luma) / max(np.median(lit @ luma), 1e-3))
+        for k in range(3):
+            on_face = face == k
+            gain = (float(np.median(observed[on_face] @ luma) / max(np.median(lit[on_face] @ luma), 1e-3))
+                    if on_face.sum() >= MIN_BOX_POINTS else everywhere)
+            lit[on_face] *= np.clip(gain, 0.1, 10.0)
+        lit_lab = cv2.cvtColor(np.clip(lit, 0, 1).astype(np.float32)[:, None], cv2.COLOR_RGB2LAB)[:, 0]
+        # Spread over the pixels, as the camera would see them.
+        splat = max(0.7, 0.6 * photo["spacing"] * to_px)
+        blur = lambda a: cv2.GaussianBlur(a, (0, 0), splat, borderType=cv2.BORDER_CONSTANT)
+        iu = np.clip(np.round(uv[:, 0]).astype(int), 0, w - 1)
+        iv = np.clip(np.round(uv[:, 1]).astype(int), 0, h - 1)
+        sums = np.zeros((h, w, 3), np.float32)
+        np.add.at(sums, (iv, iu), lit_lab)
+        counts = np.zeros((h, w), np.float32)
+        np.add.at(counts, (iv, iu), 1.0)
+        weight = blur(counts)
+        covered = (weight >= 0.05) & mask
+        predicted = blur(sums) / np.maximum(weight, 1e-6)[..., None]
+        bands = []
+        for inner, outer in photo["sigmas"]:
+            key = ("frame", round(4 * inner * to_px) / 4, round(4 * outer * to_px) / 4, round(4 * splat) / 4)
+            if key not in self._photo_images:
+                if len(self._photo_images) > 16:
+                    self._photo_images.clear()
+                self._photo_images[key] = self._photo_band(blur(lab), mask.astype(np.float32),
+                                                           inner * to_px, outer * to_px)[mask].astype(np.float64)
+            mine = self._photo_band(predicted, covered.astype(np.float32), inner * to_px, outer * to_px)
+            mine[~covered] = 0.0
+            bands.append((mine[mask].astype(np.float64), self._photo_images[key]))
+        return {"bands": bands, "covered": covered[mask], "seen": len(idx)}
+
+    def photo_score(self, scale, R, t, n=None, detail=False):
+        """How well the mesh's pattern lies where the frame's is at this pose
+        (see PHOTO_SAMPLES): a normalised cross-correlation over the mask's
+        pixels, -1 to 1, weighted per channel by the frame's own spread there
+        -- the same for every pose -- or None where nothing is told. `n`: the
+        first n samples only; `detail`: (score, samples seen, per band and
+        channel ncc). A pose leaving part of the mask's pattern unexplained
+        is the worse for it."""
+        return self.photo_score_of(self.photo_predict(scale, R, t, n), detail)
+
+    def photo_score_of(self, pred, detail=False):
+        """photo_score() of a photo_predict()."""
+        if pred is None:
+            return (None, 0, None) if detail else None
+        levels, per = [], []
+        for predicted, seen_lab in pred["bands"]:
+            num = den = 0.0
+            for c in range(3):
+                y, x = seen_lab[:, c] - seen_lab[:, c].mean(), predicted[:, c] - predicted[:, c].mean()
+                sy, sx = float(np.sqrt(np.mean(y * y))), float(np.sqrt(np.mean(x * x)))
+                if sy < 0.5 * PHOTO_MIN_TEXTURE:
+                    per.append(None)
+                    continue
+                ncc = float(np.mean(x * y) / (sx * sy)) if sx > 1e-6 else 0.0
+                per.append(round(ncc, 3))
+                num, den = num + sy * ncc, den + sy
+            if den > 0:
+                levels.append(num / den)
+        score = float(np.mean(levels)) if levels else None
+        return (score, pred["seen"], per) if detail else score
+
+    def photo_compare(self, a, b):
+        """Which of two poses' predictions (photo_predict()) the frame's
+        colours bear out, where they differ: on the mask's pixels where the
+        two predict colours PHOTO_MIN_TEXTURE or more apart, each one's
+        residual against the frame's, its gain per channel fitted on the whole
+        mask (the light's), as a share of the frame's own there; (a's, b's,
+        pixels), the bands' mean, or None where under PHOTO_COMPARE_MIN_PX
+        pixels differ. A pattern one predicts and the frame has not counts
+        against it as one the frame has and it predicts not."""
+        if a is None or b is None:
+            return None
+        errs, count = [], 0
+        for (pa, seen), (pb, _) in zip(a["bands"], b["bands"]):
+            differ = np.linalg.norm(pa - pb, axis=1) >= PHOTO_MIN_TEXTURE
+            if differ.sum() < PHOTO_COMPARE_MIN_PX:
+                continue
+            out = []
+            for p in (pa, pb):
+                gain = np.clip(np.sum(seen * p, 0) / np.maximum(np.sum(p * p, 0), 1e-9), 0.0, None)
+                out.append(float(np.sum((seen[differ] - gain * p[differ]) ** 2)))
+            own = float(np.sum(seen[differ] ** 2)) + 1e-9
+            errs.append((out[0] / own, out[1] / own))
+            count = max(count, int(differ.sum()))
+        if not errs:
+            return None
+        return float(np.mean([e[0] for e in errs])), float(np.mean([e[1] for e in errs])), count
+
     def place(self, scale, R, mesh_n):
         """Translation putting the mesh's unhidden side on the observed points.
 
@@ -2891,11 +3701,20 @@ class _ModelFit:
         cost_a, cost_c = sat(dist_a), sat(below)
         cost_b = np.where(bad_b, 1.0, sat(dist_b)) if len(idx) else np.zeros(1)
         out["cost"] = cost_a.mean() + (cost_b.mean() if len(idx) else 0.0) + cost_c.mean()
+        # The outline of the mesh the camera would see against the part's mask (MODEL_OUTLINE_COST).
+        if MODEL_OUTLINE_COST and getattr(self, "outline_px", 0):
+            s_px, inter = outline_counts(P[idx], self.K, spacing, self.outline_mask)
+            shares = outline_shares(s_px, self.outline_px, inter)
+            out["outline"] = shares
+            out["cost"] += MODEL_OUTLINE_WEIGHT * (1.0 - shares["iou"])
         # How much the cost would change on another draw of as many points:
         # the standard error of each mean it is the sum of (turn_margin()).
         out["cost_se"] = float(np.sqrt(cost_a.var() / max(len(cost_a), 1) + cost_b.var() / max(len(cost_b), 1)
                                        + cost_c.var() / max(len(cost_c), 1)))
         out["fitness"] = float(np.mean(dist_a < self.tol))
+        # Of the view's points, before any cut by the part's size, the share
+        # the mesh explains (MODEL_MIN_COVER).
+        out["cover"] = out["fitness"] * float(getattr(self, "obs_share", 1.0))
         out["contradiction"] = float(bad_b.mean()) if len(idx) else 0.0
         out["penetration"] = float(np.mean(below > self.tol))
         out["open_points"] = len(idx)
@@ -2995,11 +3814,14 @@ class _ModelFit:
                                     bounds)
         return R, t, self.terms(scale, R, t, MODEL_SAMPLES, MODEL_FINE_POINTS), scale
 
-    def polish(self, scale, R, t, terms, free_scale=False, free_axes=False):
+    def polish(self, scale, R, t, terms, free_scale=False, free_axes=False, max_axes=None,
+               min_axes=None):
         """Descend the cost itself, a step along or about each of the mesh's
         box axes at a time -- and, if `free_scale`, of the mesh's scale, or if
-        `free_axes`, of its scale along each box axis. Returns R, t, terms and
-        the scale (three numbers once `free_axes`).
+        `free_axes`, of its scale along each box axis, each no larger than
+        `max_axes` and no smaller than `min_axes` (three numbers each; None:
+        no bound but the mesh's own). Returns
+        R, t, terms and the scale (three numbers once `free_axes`).
 
         ICP's squared residuals are not the cost: along a direction little
         holds -- a thin part whose near end is hidden slides along its length
@@ -3007,9 +3829,18 @@ class _ModelFit:
         the cost prefers.
         """
         seen = np.ones(3, bool)
+        outlined = bool(MODEL_OUTLINE_COST and getattr(self, "outline_px", 0))
         if free_axes:
             scale = np.broadcast_to(np.asarray(scale, np.float64), (3,)).copy()
-            seen = self.axes_seen(R, t, scale)
+            if outlined:
+                # The outline in the cost holds a length to the mask: an axis
+                # the points span, nothing but the part past its ends. Not
+                # both ends shown (ends_seen()): a mesh narrowed inside the
+                # part's points has its sides behind them, "hidden", and was
+                # never let regrow (MODEL_OUTLINE_COST).
+                seen = self.axes_seen(R, t, scale, ends=False) & self.ends_open(R, t, scale)
+            else:
+                seen = self.axes_seen(R, t, scale)
         axes = R @ self.model.box[:3, :3]
         centre = R @ (self.linear(scale) @ self.model.box[:3, 3]) + t
         lo, hi = self.model.scale_range
@@ -3025,6 +3856,13 @@ class _ModelFit:
                 if free_axes:
                     moves += [(("stretch", k), sign, False) for k in range(3) if seen[k]
                               for sign in (1.0, -1.0)]
+                    if outlined:
+                        # And with its end nearer the camera kept where it is:
+                        # grown about its centre, a mesh lying on the part's
+                        # seen face is pushed out of it towards the camera, and
+                        # a mesh narrowed on it stays narrowed (MODEL_OUTLINE_COST).
+                        moves += [(("anchored", k), sign, False) for k in range(3) if seen[k]
+                                  for sign in (1.0, -1.0)]
                 tries = []
                 for axis, sign, turn in moves:
                     sm = scale
@@ -3036,8 +3874,19 @@ class _ModelFit:
                             sm[axis[1]] *= 1 + 2 * sign * step_s
                             if not _stretch_allowed(sm, self.model.scale_range, self.model.stretch_max):
                                 continue
+                            if (max_axes is not None and sign > 0
+                                    and sm[axis[1]] > max_axes[axis[1]] * (1 + 1e-9)):
+                                continue
+                            if (min_axes is not None and sign < 0
+                                    and sm[axis[1]] < min_axes[axis[1]] * (1 - 1e-9)):
+                                continue
                         sm = float(sm) if np.ndim(sm) == 0 else sm
-                        Rm, tm = R, centre - R @ (self.linear(sm) @ self.model.box[:3, 3])
+                        moved = centre
+                        if isinstance(axis, tuple) and axis[0] == "anchored":
+                            k, a = axis[1], axes[:, axis[1]]
+                            grown = (sm[k] - scale[k]) * self.model.extent[k]
+                            moved = centre + a * np.sign(a @ centre) * grown / 2
+                        Rm, tm = R, moved - R @ (self.linear(sm) @ self.model.box[:3, 3])
                     elif turn:
                         E = _rotation(sign * step_rad * axes[:, axis])
                         Rm, tm = E @ R, E @ (t - centre) + centre
@@ -3058,6 +3907,193 @@ class _ModelFit:
                 axes = R @ self.model.box[:3, :3]
                 centre = R @ (self.linear(scale) @ self.model.box[:3, 3]) + t
         return R, t, terms, scale
+
+    def silhouette_refine(self, scale, R, t, terms, silhouette):
+        """The pose, and the scale along the box axes the camera sees across,
+        moved so the mesh's outline lies on `silhouette`'s, the part's SAM2
+        mask, as far as its depth allows (MODEL_SILHOUETTE_STEPS_PX):
+        (R, t, scale, terms, note), or None where that does not pay."""
+        mask = np.asarray(silhouette, bool)
+        if mask.shape != self.depth.shape or mask.sum() < MIN_BOX_POINTS:
+            return None
+        h, w = mask.shape
+        K = self.K
+        scale_in = scale
+        scale = np.broadcast_to(np.asarray(scale, np.float64), (3,)).copy()
+        box = self.model.box[:3, :3]
+        box_c0 = self.linear(scale) @ self.model.box[:3, 3]
+        trunc = image_px(MODEL_SILHOUETTE_TRUNC_PX, mask.shape)
+        centre0 = R @ box_c0 + t
+        if centre0[2] <= 1e-3:
+            return None
+        px_m = float(centre0[2]) / K[0, 0]          # a pixel's span at the part, in metres
+        spacing_px = _overall(scale) * self.model.spacing / px_m
+        radius = int(np.clip(np.ceil(0.75 * spacing_px), 1, 15))
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+        ring3 = np.ones((3, 3), np.uint8)
+        samples = self.model.points[:MODEL_SAMPLES]
+
+        def project(sm, Rm, tm):
+            P = samples @ (Rm @ self.linear(sm)).T + tm
+            P = P[P[:, 2] > 1e-3]
+            uv = P @ K.T
+            return uv[:, 0] / uv[:, 2], uv[:, 1] / uv[:, 2], P[:, 2]
+
+        # The region worked on: the mask's box and the mesh's, grown by as far
+        # as the mesh may move or grow and a distance is counted.
+        u, v, _ = project(scale, R, t)
+        if not len(u):
+            return None
+        rows, cols = np.flatnonzero(mask.any(1)), np.flatnonzero(mask.any(0))
+        grow = (trunc + int(np.ceil(image_px(MODEL_SILHOUETTE_MAX_PX, mask.shape)))
+                + int(np.ceil(MODEL_SILHOUETTE_MAX_STRETCH * max(np.ptp(u), np.ptp(v)))) + 2 * radius + 4)
+        y0, y1 = max(0, int(min(rows[0], v.min())) - grow), min(h, int(max(rows[-1], v.max())) + grow + 1)
+        x0, x1 = max(0, int(min(cols[0], u.min())) - grow), min(w, int(max(cols[-1], u.max())) + grow + 1)
+        if y1 - y0 < 3 or x1 - x0 < 3:
+            return None
+        region = (slice(y0, y1), slice(x0, x1))
+        mask_r, depth_r = mask[region], self.depth[region]
+        # The image's own edge is no edge of the part's, nor of its mesh's.
+        frame_edge = np.zeros(mask_r.shape, bool)
+        frame_edge[0], frame_edge[-1] = y0 == 0, y1 == h
+        frame_edge[:, 0] |= x0 == 0
+        frame_edge[:, -1] |= x1 == w
+
+        def outline(S):
+            return S & ~(cv2.erode(S.astype(np.uint8), ring3) > 0)
+
+        mask_edge = outline(mask_r)
+        to_mask_edge = cv2.distanceTransform((~mask_edge).astype(np.uint8), cv2.DIST_L2, 3)
+        # Off the part's outline: whatever is nearer than its mesh, outside it.
+        nearer = ~mask_r & (depth_r > 0)
+
+        def outline_px(sm, Rm, tm):
+            u, v, z = project(sm, Rm, tm)
+            iu, iv = np.round(u).astype(int) - x0, np.round(v).astype(int) - y0
+            keep = (iu >= 0) & (iu < x1 - x0) & (iv >= 0) & (iv < y1 - y0)
+            if keep.sum() < MIN_BOX_POINTS:
+                return np.inf
+            iu, iv, z = iu[keep], iv[keep], z[keep]
+            dots = np.zeros(mask_r.shape, np.uint8)
+            dots[iv, iu] = 1
+            S = cv2.morphologyEx(dots, cv2.MORPH_CLOSE, kernel) > 0
+            zbuf = np.full(mask_r.shape, 1e6, np.float32)
+            np.minimum.at(zbuf, (iv, iu), z.astype(np.float32))
+            zbuf = cv2.erode(zbuf, kernel)
+            hiding = nearer & (zbuf < 1e5) & (depth_r < zbuf - self.hidden_m)
+            hiding = cv2.dilate(hiding.astype(np.uint8), kernel) > 0
+            mesh_edge = outline(S)
+            mine = mesh_edge & ~hiding & ~frame_edge
+            theirs = mask_edge & ~hiding & ~frame_edge
+            if mine.sum() < 10 or theirs.sum() < 10:
+                return np.inf
+            to_mesh_edge = cv2.distanceTransform((~mesh_edge).astype(np.uint8), cv2.DIST_L2, 3)
+            return 0.5 * (float(np.minimum(to_mask_edge[mine], trunc).mean())
+                          + float(np.minimum(to_mesh_edge[theirs], trunc).mean()))
+
+        # The mesh's colours on the frame's, where it has them (PHOTO_REFINE_WEIGHT):
+        # a part of the score while searching, all of it to judge.
+        use_photo = (getattr(self, "image", None) is not None
+                     and self.photo_score(scale, R, t, n=PHOTO_SEARCH_SAMPLES) is not None)
+
+        def objective(sm, Rm, tm, points=(MODEL_SAMPLES, MODEL_FINE_POINTS), photo_n=PHOTO_SEARCH_SAMPLES):
+            line = outline_px(sm, Rm, tm)
+            depth = self.terms(sm, Rm, tm, *points)
+            if depth is None or not np.isfinite(line):
+                return np.inf, line, depth, None
+            photo = (self.photo_score(sm, Rm, tm, n=photo_n) or 0.0) if use_photo else None
+            return (depth["cost"] + MODEL_SILHOUETTE_COST_PER_PX * line
+                    - (PHOTO_REFINE_WEIGHT * photo if photo is not None else 0.0)), line, depth, photo
+
+        start, start_px, _, _ = objective(scale, R, t)
+        if not np.isfinite(start):
+            return None
+        start_photo = (self.photo_score(scale, R, t) or 0.0) if use_photo else None
+        ray = centre0 / np.linalg.norm(centre0)
+        e1 = np.cross(ray, [0.0, 1.0, 0.0])
+        e1 = e1 / max(np.linalg.norm(e1), 1e-12)
+        e2 = np.cross(ray, e1)
+        max_rad = np.radians(MODEL_SILHOUETTE_MAX_DEG)
+        max_m = image_px(MODEL_SILHOUETTE_MAX_PX, mask.shape) * px_m
+        max_deep = max(max_m, MODEL_HIDDEN_TOLS * self.tol)
+        lo, hi = scale * (1 - MODEL_SILHOUETTE_MAX_STRETCH), scale * (1 + MODEL_SILHOUETTE_MAX_STRETCH)
+        # Only the box axes the camera sees across take a stretch: the one
+        # along its line of sight shows in no outline.
+        across = np.abs(ray @ (R @ box)) < MODEL_SILHOUETTE_ACROSS_COS
+        R0, s0 = R, scale.copy()
+        best, Rb, tb, sb = start, R, t, scale
+        for step_px, step_deg, step_s in zip(MODEL_SILHOUETTE_STEPS_PX, MODEL_SILHOUETTE_STEPS_DEG,
+                                             MODEL_SILHOUETTE_STEPS_SCALE):
+            step_m, step_rad = step_px * px_m, np.radians(step_deg)
+            for _ in range(MODEL_SILHOUETTE_ROUNDS):
+                axes = Rb @ box
+                centre = Rb @ (self.linear(sb) @ self.model.box[:3, 3]) + tb
+                tries = []
+                for sign in (1.0, -1.0):
+                    for k in range(3):
+                        E = _rotation(sign * step_rad * axes[:, k])
+                        tries.append((sb, E @ Rb, E @ (tb - centre) + centre))
+                    for e in (e1, e2, ray):
+                        tries.append((sb, Rb, tb + sign * step_m * e))
+                    for k in np.flatnonzero(across):
+                        sm = sb.copy()
+                        sm[k] *= 1 + sign * step_s
+                        if not (lo[k] <= sm[k] <= hi[k]) or not _stretch_allowed(
+                                sm, self.model.scale_range, self.model.stretch_max):
+                            continue
+                        # Grown about its face to the camera: back along the
+                        # line of sight by what it grows toward it.
+                        grown = 0.5 * (sm[k] - sb[k]) * self.model.extent[k] * abs(axes[:, k] @ ray)
+                        cm = centre + grown * ray
+                        tries.append((sm, Rb, cm - Rb @ (self.linear(sm) @ self.model.box[:3, 3])))
+                found = None
+                for sm, Rm, tm in tries:
+                    turned = np.arccos(np.clip((np.trace(Rm @ R0.T) - 1) / 2, -1, 1))
+                    moved = (Rm @ (self.linear(sm) @ self.model.box[:3, 3]) + tm) - centre0
+                    deep = moved @ ray
+                    if turned > max_rad or np.linalg.norm(moved - deep * ray) > max_m or abs(deep) > max_deep:
+                        continue
+                    c = objective(sm, Rm, tm)[0]
+                    if c < (best if found is None else found[0]) - 1e-4:
+                        found = (c, sm, Rm, tm)
+                if found is None:
+                    break
+                best, sb, Rb, tb = found
+        if best >= start:
+            return None
+        # Judged on every point, as the fit was.
+        fine_start = (terms["cost"] + MODEL_SILHOUETTE_COST_PER_PX * start_px
+                      - (PHOTO_REFINE_WEIGHT * start_photo if use_photo else 0.0))
+        verdict = lambda tr: (model_pose_rejection(tr) is None, model_pose_rejection(tr, coarse=True) is None)
+        before = verdict(terms)
+        for share in (1.0, 0.5):
+            if share == 1.0:
+                sm, Rm, tm = sb, Rb, tb
+            else:
+                sm = s0 * (sb / s0) ** share
+                Rm = _rotation(share * cv2.Rodrigues(Rb @ R0.T)[0].ravel()) @ R0
+                cm = centre0 + share * ((Rb @ (self.linear(sb) @ self.model.box[:3, 3]) + tb) - centre0)
+                tm = cm - Rm @ (self.linear(sm) @ self.model.box[:3, 3])
+            total, line, new, photo = objective(sm, Rm, tm, photo_n=PHOTO_SAMPLES)
+            outline_gain = line <= start_px - MODEL_SILHOUETTE_MIN_GAIN_PX
+            photo_gain = use_photo and photo >= start_photo + PHOTO_REFINE_MIN_GAIN
+            if (new is None or not (outline_gain or photo_gain) or total >= fine_start
+                    or new["cost"] > terms["cost"] + MODEL_TURN_COST_SLACK):
+                continue
+            after = verdict(new)
+            if (before[0] and not after[0]) or (before[1] and not after[1]):
+                continue
+            for key, value in terms.items():
+                new.setdefault(key, value)
+            turned = np.degrees(np.arccos(np.clip((np.trace(Rm @ R0.T) - 1) / 2, -1, 1)))
+            moved = np.linalg.norm((Rm @ (self.linear(sm) @ self.model.box[:3, 3]) + tm) - centre0) * 1000
+            grown = ", scaled " + " x ".join(f"{g:.3f}" for g in sm / s0) if not np.allclose(sm, s0) else ""
+            colours = f", colours {start_photo:.2f} -> {photo:.2f}" if use_photo else ""
+            note = (f"outline refined {start_px:.1f} -> {line:.1f} px{colours}{' (half way)' if share < 1 else ''}: "
+                    f"turned {turned:.1f} deg, moved {moved:.1f} mm{grown}, "
+                    f"cost {terms['cost']:.3f} -> {new['cost']:.3f}")
+            return Rm, tm, (scale_in if np.allclose(sm, s0) else sm), new, note
+        return None
 
     def candidates(self, on_support=True):
         """Starting rotations: the mesh's box axes laid on the observed box's
@@ -3395,6 +4431,32 @@ class _ModelFit:
         doubts = [way for way in sorted(ways, key=lambda way: way[0]["cost"])
                   if way is not kept and rank[way[3]] >= rank[kept[3]]
                   and way[0]["cost"] <= kept[0]["cost"] + margin(kept, way)]
+        # Of those the depth cannot tell apart, the one the mesh's pattern
+        # lies on (see PHOTO_SAMPLES): the ways round the best scored beats
+        # where they differ out of doubt; the published one among them, the
+        # best published in its place.
+        if doubts and getattr(self, "image", None) is not None:
+            tied = [kept] + doubts
+            preds = [self.photo_predict(scale, way[1], way[2]) for way in tied]
+            scores = [self.photo_score_of(pred) for pred in preds]
+            known = sorted(((sc, i) for i, sc in enumerate(scores) if sc is not None), reverse=True)
+            if len(known) >= 2 and known[0][0] >= PHOTO_MIN_SCORE:
+                best_score, best = known[0]
+                beaten = []
+                for i in range(len(tied)):
+                    told = None if i == best else self.photo_compare(preds[best], preds[i])
+                    if told is not None and (told[1] - told[0]) / max(told[0], told[1], 1e-9) >= PHOTO_DECIDE_MARGIN:
+                        beaten.append(i)
+                if beaten:
+                    if 0 in beaten:
+                        note += (f"; turned to the way round the mesh's colours lie on (score "
+                                 f"{best_score:.2f} against {scores[0] if scores[0] is not None else float('nan'):.2f})")
+                        kept = tied[best]
+                    # Else the published one stays; only the beaten go.
+                    doubts = [way for i, way in enumerate(tied) if way is not kept and i not in beaten]
+                    note += f"; {len(beaten)} way(s) round out of doubt by the colours"
+                else:
+                    note += f"; the colours tell the ways round no better (scores {best_score:.2f}, next {known[1][0]:.2f})"
         if doubts:
             costs = ", ".join(f"{way[0]['cost']:.3f}" for way in doubts)
             note += f"; {len(doubts)} other way{'s' if len(doubts) > 1 else ''} round in doubt, costing {costs}"
@@ -3935,6 +4997,9 @@ def model_pose_rejection(terms, coarse=False):
     penetration = _share_bound(penetration, terms.get("mesh_points"))
     if terms["fitness"] < fitness:
         failed.append(f"fitness < {fitness:.2f}")
+    cover = terms.get("cover")
+    if cover is not None and cover < MODEL_MIN_COVER:
+        failed.append(f"explains {cover:.0%} of the part's depth points < {MODEL_MIN_COVER:.0%}")
     if terms["contradiction"] > contradiction:
         failed.append(f"contradiction > {contradiction:.2f}")
     if terms["penetration"] > penetration:
@@ -3947,7 +5012,7 @@ def model_pose_rejection(terms, coarse=False):
 
 
 def fit_model_box(model, view, K, rng=None, through=None, scale_hint=None, located=None, image=None,
-                  known_shape=None, budget=None, anchors=None):
+                  known_shape=None, budget=None, anchors=None, silhouette=None):
     """Box of one object from its mesh: ((T_cam_box, extent, note), None) if
     the mesh fits the view, (None, reason) if not.
 
@@ -4007,11 +5072,18 @@ def fit_model_box(model, view, K, rng=None, through=None, scale_hint=None, locat
             # Set by the support before, measured by the view only at that size.
             axis_source = ["support" if a == "support" else b for a, b in zip(rescued, axis_source)]
         terms, R, t, quality, axial = fit.axial(terms, R, t, scale, quality)
+    outline_note = None
+    if quality is not None and silhouette is not None:
+        # Onto the part's outline, the last move (MODEL_SILHOUETTE_STEPS_PX).
+        refined = fit.silhouette_refine(scale, R, t, terms, silhouette)
+        if refined is not None:
+            R, t, scale, terms, outline_note = refined
     stats = (f"fitness {terms['fitness']:.2f}, contradiction {terms['contradiction']:.2f}, "
              f"penetration {terms['penetration']:.2f}, {terms['hidden']:.0%} hidden "
              f"({terms['unmasked']:.0%} outside the mask at the mesh's depth), "
              f"p95 distance {terms['p95_distance'] * 1000:.1f} mm, "
-             f"scale {_describe(scale)} ({terms['scale_note']}), {fit.observation_note}")
+             f"scale {_describe(scale)} ({terms['scale_note']}), {fit.observation_note}"
+             + (f", {outline_note}" if outline_note else ""))
     if quality is None:
         return None, FitRefusal(f"{stats}; {model_pose_rejection(terms, coarse=True)}", points_stray(terms),
                                 (R, t, scale))
@@ -4080,7 +5152,7 @@ def fit_model_box(model, view, K, rng=None, through=None, scale_hint=None, locat
 
 
 def retry_mesh_fit(model, mask, metres, K, through=None, scale_hint=None, located=None, image=None,
-                   known_shape=None, anchors=None):
+                   known_shape=None, anchors=None, outline=True):
     """Worker owns its model state and frame snapshot, never the live pipeline."""
     model = copy.copy(model)
     try:
@@ -4088,7 +5160,8 @@ def retry_mesh_fit(model, mask, metres, K, through=None, scale_hint=None, locate
         if view is None:
             return None, "insufficient current depth", model
         fit, reason = fit_model_box(model, view, K, through=through, scale_hint=scale_hint, located=located,
-                                    image=image, known_shape=known_shape, anchors=anchors)
+                                    image=image, known_shape=known_shape, anchors=anchors,
+                                    silhouette=mask if outline else None)
         return fit, reason, model
     except Exception as exc:
         return None, f"{type(exc).__name__}: {exc}", model
@@ -4136,15 +5209,16 @@ def turn_kind(model, D):
     return None if round_axis(model, scale) == long_k else "spin"
 
 
-def carried_view(model, mask, metres, K, through=None, anchors=None):
+def carried_view(model, mask, metres, K, through=None, anchors=None, image=None):
     """This frame's view of a fitted part, as a _ModelFit to score or
     correct its carried pose on; None where the view shows too little.
     `anchors`: where its clicked point falls in this frame (anchor_pixel()),
-    to say which depth piece of its mask it is (connected_depth_foreground())."""
+    to say which depth piece of its mask it is (connected_depth_foreground());
+    `image`: its RGB, for the mesh's colours (photo_score())."""
     view = observe(mask, metres, K)
     if view is None:
         return None
-    fit = _ModelFit(model, view, K, np.random.default_rng(0), through, anchors=anchors)
+    fit = _ModelFit(model, view, K, np.random.default_rng(0), through, anchors=anchors, image=image)
     # How far the mesh lies off its part is the mesh's, as its fit settled it
     # (narrow_tol()); the sensor's part is this frame's.
     settled = getattr(model, "fitted_tol", None)
@@ -4188,6 +5262,47 @@ def correct_carried_pose(fit, model, pose, scale=None, known=None):
     return out, float(terms["cost"])
 
 
+def ruled_turn_of(model, last, pose, ruled):
+    """The (id, turn) of `ruled` ([(id, 4x4 turn relative to the published
+    pose)]) that `pose` is turned by from `last` (the published mesh's pose
+    where the part was last on it), the same way round as it (same_way());
+    None for none. See LOCK_CONTINUITY_MAX_GAP_S."""
+    if last is None or not ruled:
+        return None
+    D = np.linalg.inv(last) @ pose
+    return next(((ident, T) for ident, T in ruled if same_way(model, T[:3, :3], D[:3, :3])), None)
+
+
+def keeps_tracked_turn(model, last, pose, cost, held_cost, ruled, continuous, holding):
+    """Whether, after a loss (not `continuous`), the tracked `pose` (cost
+    `cost`) stays though the pose where the part was last on it (`last`,
+    corrected here at `held_cost`) fits better: `pose` turned from `last` by
+    a ruled-out way round of `ruled`, and the view telling the two no better
+    than MODEL_TURN_COST_SLACK -- the part may really have turned so, and the
+    binding's views, not the depth's noise, are to tell (Binding.reopen()).
+    See LOCK_CONTINUITY_MAX_GAP_S."""
+    return (not continuous and not holding and held_cost > cost - MODEL_TURN_COST_SLACK
+            and ruled_turn_of(model, last, pose, ruled) is not None)
+
+
+def undo_ruled_turn(fit, model, pose, cost, last, ruled, mask, metres, K, known=None):
+    """(pose, cost, id): `pose` (cost `cost` on this frame's view `fit`), turned
+    from `last` by a ruled-out way round of `ruled` (ruled_turn_of()), with
+    that turn undone and corrected on the view, where the view tells the two
+    no better than MODEL_TURN_COST_SLACK and the undone pose lies on the part;
+    the id of the turn undone, else `pose`, `cost` and None. See
+    LOCK_CONTINUITY_MAX_GAP_S."""
+    found = ruled_turn_of(model, last, pose, ruled)
+    if found is None:
+        return pose, cost, None
+    ident, T = found
+    back, back_cost = correct_carried_pose(fit, model, pose @ np.linalg.inv(T), known=known)
+    if (back_cost <= cost + MODEL_TURN_COST_SLACK
+            and not carried_fit_rejection(model, back, mask, metres, K, fit=fit, known=known)):
+        return back, back_cost, ident
+    return pose, cost, None
+
+
 def correct_max_m(model):
     """The move a correction may make and be a refinement (MODEL_CORRECT_MAX_DEG):
     the fitted mesh's far points turned that much about its centre."""
@@ -4201,6 +5316,15 @@ def correct_max_m(model):
 # not look for it again while the fingertips touch it. Tried as any prior is
 # (apply_priors()), on the view where the mesh lies so (prior_region()).
 HOLD_PRIOR_SOURCE = "robot_hold"
+# The pose prior of the way round the person says a part lies (the agent's
+# PERSON_PRIOR_SOURCE: a way its box lies alike, or any the tracker does not
+# keep in doubt to be chosen by id): taken as said, whatever the view's
+# evidence -- published that way round (Binding.add()/turn_binding(), revived
+# where ruled out) and chosen by the person (Binding.choose(), the rest ruled
+# out), as a person's choice by id is (meta["bind"]). Scored as any prior,
+# the views' votes ruled it out at once, 9 to 0, and the tester went back the
+# way the person had said it did not lie (2026-12-20).
+PERSON_PRIOR_SOURCE = "person_way"
 
 
 def prior_region(model, pose, metres, K):
@@ -4263,9 +5387,11 @@ def carried_axial_of(model, fit, pose, mask, metres, K):
 
 
 def carried_check_of(model, mask, depth, depth_factor, K, through, anchors, carried, start, still, holding,
-                     baseline):
+                     baseline, ruled=(), continuous=True):
     """PoseServer.check_carried_mesh()'s search for a part kept on its part
     (CHECK_IN_WORKER): its corrected pose, whether held where last seen,
+    a ruled-out turn undone ("undone", its id; `ruled` the ways round ruled
+    out, `continuous` whether tracked through: LOCK_CONTINUITY_MAX_GAP_S),
     and, kept on the part, its axial slide; {"why": ...} where the carried
     fit is off the part, the rest then made in the server, as before. Pure:
     the same as made there."""
@@ -4289,13 +5415,20 @@ def carried_check_of(model, mask, depth, depth_factor, K, through, anchors, carr
             held, held_cost = correct_carried_pose(fit, model, last, known=known)
             better = (held_cost <= cost + MODEL_CORRECT_MIN_GAIN if holding
                       else held_cost < cost - MODEL_CORRECT_MIN_GAIN)
+            if better and keeps_tracked_turn(model, last, pose, cost, held_cost, ruled, continuous, holding):
+                better = False
             if better and not carried_fit_rejection(model, held, mask, metres, K, fit=fit, known=known):
                 pose, cost, held_here = held, held_cost, True
+    undone = None
+    if continuous and ruled and still is not None and not held_here:
+        pose, cost, undone = undo_ruled_turn(fit, model, pose, cost, still @ model.fitted_pose, ruled,
+                                             mask, metres, K, known=known)
     why = carried_fit_rejection(model, pose, mask, metres, K, fit=fit, known=known)
     if why:
         return {"fit": True, "why": why}
     slid, report = carried_axial_of(model, fit, pose, mask, metres, K)
-    return {"fit": True, "why": "", "pose": pose, "held_here": held_here, "slid": slid, "axial": report}
+    return {"fit": True, "why": "", "pose": pose, "held_here": held_here, "slid": slid, "axial": report,
+            "undone": undone}
 
 
 def _model_parts(model):
@@ -4396,6 +5529,60 @@ def sample_evidence(fit, P, spacing):
     on[idx] = open_ & in_mask & (np.abs(d - P[idx, 2]) <= fit.tol)
     through[idx] = open_ & (~in_mask | (fit.mask[v, u] & (d > P[idx, 2] + fit.tol)))
     return on, through
+
+
+def outline_counts(P, K, gap_m, mask, exclude=None, step=MODEL_OUTLINE_STEP):
+    """Pixels of the outline of points `P` (camera frame), closed over
+    `gap_m` (their spacing), on every `step`-th pixel each way, and of them
+    on `mask` (bool, that grid), less `exclude` (the same grid; None:
+    nothing): (outline px, shared px)."""
+    P = P[P[:, 2] > 1e-3]
+    if not len(P):
+        return 0, 0
+    hs, ws = mask.shape
+    uv = np.round((P[:, :2] / P[:, 2:3] * np.array([K[0, 0], K[1, 1]]) + K[:2, 2]) / step).astype(np.int64)
+    inside = (uv[:, 0] >= 0) & (uv[:, 0] < ws) & (uv[:, 1] >= 0) & (uv[:, 1] < hs)
+    if not inside.any():
+        return 0, 0
+    # Closed over the samples' spacing as projected at the nearest of them.
+    k = max(3, int(np.ceil(2 * gap_m * max(K[0, 0], K[1, 1]) / float(P[:, 2].min()) / step)) | 1)
+    uv = uv[inside]
+    x0, y0 = np.maximum(uv.min(0) - k, 0)
+    x1, y1 = np.minimum(uv.max(0) + k, [ws - 1, hs - 1])
+    canvas = np.zeros((y1 - y0 + 1, x1 - x0 + 1), np.uint8)
+    canvas[uv[:, 1] - y0, uv[:, 0] - x0] = 1
+    canvas = cv2.morphologyEx(canvas, cv2.MORPH_CLOSE,
+                              cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))).astype(bool)
+    if exclude is not None:
+        canvas &= ~exclude[y0:y1 + 1, x0:x1 + 1]
+    return int(np.count_nonzero(canvas)), int(np.count_nonzero(canvas & mask[y0:y1 + 1, x0:x1 + 1]))
+
+
+def outline_shares(s_px, m_px, inter):
+    """{"iou", "outside", "uncovered"} of an outline of `s_px` pixels, a mask
+    of `m_px`, `inter` shared; None where neither has one."""
+    if s_px == 0 and m_px == 0:
+        return None
+    return {"iou": inter / max(s_px + m_px - inter, 1),
+            "outside": (s_px - inter) / s_px if s_px else None,
+            "uncovered": (m_px - inter) / m_px if m_px else None}
+
+
+def mesh_outline_check(model, pose, linear, K, mask, exclude=None, step=MODEL_OUTLINE_STEP):
+    """The mesh at `pose`, scaled by `linear` (as the reply's model_pose and
+    model_linear), against `mask` (bool, the image's every `step`-th pixel
+    each way), less `exclude` (the same grid; None: nothing):
+    {"iou", "outside", "uncovered"} (MODEL_OUTLINE_STEP), None where neither
+    the outline nor the mask has a pixel in view."""
+    mask = np.asarray(mask, dtype=bool)
+    if exclude is not None:
+        mask = mask & ~exclude
+    L = np.asarray(linear, np.float64)
+    P = (model.points @ L.T) @ pose[:3, :3].T + pose[:3, 3]
+    gap = model.spacing * float(np.abs(np.linalg.eigvalsh((L + L.T) / 2)).max())
+    s_px, inter = outline_counts(P, np.asarray(K, np.float64), gap, mask, exclude, step)
+    out = outline_shares(s_px, int(np.count_nonzero(mask)), inter)
+    return None if out is None else {k: None if x is None else round(x, 3) for k, x in out.items()}
 
 
 def mesh_depth(model, pose, linear, K, shape):
@@ -4631,6 +5818,8 @@ class Binding:
         # The last frame's silhouettes of the ways round turned end for end,
         # {(j, k): ends_evidence()} (ENDS_SILHOUETTE_SIGMAS).
         self.last_ends = {}
+        # The last frame's colour scores of the ways round (vote_texture()).
+        self.last_texture = {}
         self.add(np.eye(4))
         for d in model_doubts(model):
             self.add(d)
@@ -4745,6 +5934,7 @@ class Binding:
         self.tol = fit.tol
         cast = self.vote(verdicts, placed)
         self.vote_ends(fit, poses, cast)
+        self.vote_texture(fit, poses, cast)
         for k in living:
             m = margins.get(k)
             if (m is not None and m < -fit.tol
@@ -4853,6 +6043,39 @@ class Binding:
                     if (a, b) not in voted and not cast:
                         counts["frames"] += 1
                 cast = True
+            if cast:
+                # This frame counted for the pair (vote_texture()).
+                voted.update({(j, k), (k, j)})
+
+    def vote_texture(self, fit, poses, voted):
+        """This frame's votes of the mesh's colours (photo_score()) on each
+        pair of living ways round, each at its pose here (`poses`): for the
+        one whose pattern lies on the frame's, PHOTO_VOTE_MARGIN or more
+        better and PHOTO_MIN_SCORE or more, as vote_ends()'s go; `voted`, the
+        ordered pairs this frame counted for already."""
+        self.last_texture = {}
+        if getattr(self.model, "photo", None) is None or getattr(fit, "image", None) is None:
+            return
+        preds = {k: fit.photo_predict(self.scales[k], P[:3, :3], P[:3, 3]) for k, P in poses.items()}
+        scores = {k: fit.photo_score_of(pred) for k, pred in preds.items()}
+        self.last_texture = scores
+        living = sorted(poses)
+        for j in living:
+            for k in living:
+                if k <= j or scores[j] is None or scores[k] is None or max(scores[j], scores[k]) < PHOTO_MIN_SCORE:
+                    continue
+                told = fit.photo_compare(preds[j], preds[k])
+                if told is None or abs(told[1] - told[0]) / max(told[0], told[1], 1e-9) < PHOTO_VOTE_MARGIN:
+                    continue
+                winner = j if told[0] < told[1] else k
+                for a, b in ((j, k), (k, j)):
+                    counts = self.tally.setdefault((a, b), dict(votes_j=0, votes_k=0, frames=0, wrong=0, told=0,
+                                                                kinds=[0, 0, 0, 0]))
+                    counts["votes_j" if winner == a else "votes_k"] += 1
+                    counts.setdefault("texture", [0, 0])[0 if winner == a else 1] += 1
+                    if (a, b) not in voted:
+                        counts["frames"] += 1
+                voted.update({(j, k), (k, j)})
 
     def ends_favoured(self):
         """The living way round the last frame's silhouettes and ends favour
@@ -4977,6 +6200,27 @@ class Binding:
         self.by = by
         return True
 
+    def reopen(self, turn, why):
+        """Way round `turn` (relative to the published one) alive and in doubt
+        again, as new: the verdicts on it and the votes of every pair it is
+        in dropped -- they were the views' of the part as tracked before, and
+        the tracker may since have turned it onto it -- and the next frame
+        looked at. Its index, or None where it is the published way round.
+        See LOCK_CONTINUITY_MAX_GAP_S."""
+        k = next((j for j in range(1, len(self.turns))
+                  if same_way(self.model, self.turns[j][:3, :3], turn[:3, :3])), None)
+        if k is None:
+            k = self.add(np.asarray(turn, np.float64))
+            if k is None:
+                return None
+        self.alive[k], self.ruled[k], self.unlikely[k] = True, None, False
+        self.unstable[k] = self.unstable[0] = 0
+        self.tally = {pair: c for pair, c in self.tally.items() if k not in pair}
+        self.last_ends = {pair: r for pair, r in self.last_ends.items() if k not in pair}
+        self.last_view = None
+        self.by = why
+        return k
+
     def rebase(self, k):
         """Make way round k the published one: the turns, re-expressed
         relative to it, k's first; its features' caches dropped."""
@@ -5100,6 +6344,18 @@ LOCATE_AREA_SLACK = (0.25, 1.5)
 # For a mesh of known scale, the size and area are those at it, this factor
 # either way for depth noise and a mask's spill.
 LOCATE_KNOWN_SCALE_SLACK = 1.25
+# A mesh with no known scale, located (no click) after it was tracked in this
+# server's run, is looked for within LOCATE_SESSION_SCALE_SLACK either way of
+# the size it was tracked at (session_scales: the median of its last
+# LOCATE_SESSION_SCALES frames whose outline covered its mask, IoU of
+# LOCATE_SESSION_MIN_IOU or more) -- or, nothing fitting so, the person is
+# asked to click it: the client's init sent again after a loss located the
+# tester, tracked at 155 mm, on a 341 px speck in the image's corner and
+# fitted it 32 mm long (2026-12-21). Only the size of what is looked for: the
+# fit is not cut by it (OBS_CUT_BY_VIEW_ONLY).
+LOCATE_SESSION_SCALE_SLACK = 1.5
+LOCATE_SESSION_SCALES = 30
+LOCATE_SESSION_MIN_IOU = 0.75
 # One view of a box shows two of its extents. The proposal's two longest
 # must be in the proportions of one such pair of the mesh's, within what the
 # fit may stretch it to: each axis MODEL_STRETCH_MAX either way. At 1.6 the
@@ -5558,6 +6814,10 @@ def locate_with_mesh(model, proposals, metres, K, clicked=(), taken=None, robot=
     low, high = model.scale_range
     if model.known_scale is not None:
         low, high = model.known_scale / LOCATE_KNOWN_SCALE_SLACK, model.known_scale * LOCATE_KNOWN_SCALE_SLACK
+    elif getattr(model, "session_scale", None) is not None:
+        # The size it was tracked at (LOCATE_SESSION_SCALE_SLACK).
+        low = max(low, model.session_scale / LOCATE_SESSION_SCALE_SLACK)
+        high = min(high, model.session_scale * LOCATE_SESSION_SCALE_SLACK)
     area_range = (m[1] * m[2] * low ** 2 * LOCATE_AREA_SLACK[0],
                   m[0] * m[1] * high ** 2 * LOCATE_AREA_SLACK[1])
     pairs = np.log([m[0] / m[1], m[0] / m[2], m[1] / m[2]])
@@ -5899,18 +7159,46 @@ def decode_models(meta, parts, count):
             raw = zlib.decompress(buf)
             nv, nf = int(spec["vertices"]), int(spec["faces"])
             coloured = bool(spec.get("colours"))
-            if nv <= 0 or nf <= 0 or len(raw) != 12 * (nv + nf) + (3 * nv if coloured else 0):
+            # With "texture": {"bytes": n}, each face's corners' UVs (float32)
+            # and the texture image, encoded (PNG or JPEG), n bytes, follow.
+            textured = isinstance(spec.get("texture"), dict)
+            tex_bytes = int(spec["texture"].get("bytes", 0)) if textured else 0
+            size = 12 * (nv + nf) + (3 * nv if coloured else 0) + (24 * nf + tex_bytes if textured else 0)
+            if nv <= 0 or nf <= 0 or len(raw) != size:
                 raise ValueError("size does not match its counts")
             vertices = np.frombuffer(raw, "<f4", 3 * nv).reshape(nv, 3)
             faces = np.frombuffer(raw, "<i4", 3 * nf, offset=12 * nv).reshape(nf, 3)
             colours = np.frombuffer(raw, np.uint8, 3 * nv, offset=12 * (nv + nf)).reshape(nv, 3) if coloured else None
+            texture, texture_note = None, ""
+            if textured:
+                at = 12 * (nv + nf) + (3 * nv if coloured else 0)
+                uvs = np.frombuffer(raw, "<f4", 6 * nf, offset=at).reshape(nf, 3, 2)
+                image = cv2.imdecode(np.frombuffer(raw, np.uint8, tex_bytes, offset=at + 24 * nf), cv2.IMREAD_COLOR)
+                if image is None:
+                    texture_note = ", texture unreadable (not used)"
+                else:
+                    image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+                    big = max(image.shape[:2])
+                    if big > PHOTO_TEXTURE_MAX_PX:
+                        f_ = PHOTO_TEXTURE_MAX_PX / big
+                        image = cv2.resize(image, None, fx=f_, fy=f_, interpolation=cv2.INTER_AREA)
+                    texture = (uvs, image)
+                    texture_note = f", texture {image.shape[1]} x {image.shape[0]}"
             known = spec.get("known_scale")
             unit = spec.get("unit_m")
             unit = 1.0 if unit is None else float(unit)
             stretch = 1.0 if meta.get("baseline") else spec.get("stretch_max")
             stretch_declared = stretch is not None
             models[index] = ObjectModel(vertices, faces, colours=colours, unit=unit,
-                                        stretch_max=MODEL_STRETCH_MAX if stretch is None else float(stretch))
+                                        stretch_max=MODEL_STRETCH_MAX if stretch is None else float(stretch),
+                                        texture=None if meta.get("baseline") else texture)
+            if meta.get("baseline"):
+                models[index].photo = None       # the unmodified fit: no RGB in it (BASELINE)
+            photo = models[index].photo
+            if textured or coloured:
+                texture_note += (f"; its pattern used in the fit (spread L*a*b* "
+                                 + "/".join(f"{x:.1f}" for x in photo["spread"]) + ")" if photo is not None
+                                 else "; its pattern too plain for the fit")
             # A known scale is the part's size against the mesh's own (1: the
             # mesh is the part's size), so in its units' terms it is that many units.
             known = None if known is None else float(known) * unit
@@ -5930,7 +7218,7 @@ def decode_models(meta, parts, count):
                   + ("" if known is None else f", scale known: {float(known):.3g}")
                   + ("" if unit == 1.0 else f", {unit:g} m a unit")
                   + ("" if stretch is None else f", proportions within {float(stretch):g}")
-                  + (", with colours" if coloured else ""), flush=True)
+                  + (", with colours" if coloured else "") + texture_note, flush=True)
         except Exception as exc:
             print(f"[server] object {index}: unusable mesh ({exc}); recognition rejected",
                   flush=True)
@@ -6077,7 +7365,8 @@ class PoseServer:
         self.surfaces = []
         self.smoother = PoseSmoother()
         self.init_report = None
-        # Each mesh's measured scales, by its id, across inits; see LOCATE_KNOWN_SCALES.
+        # Each mesh's measured scales, by its id, this init's; see LOCATE_KNOWN_SCALES
+        # and KNOWN_SCALES_PER_INIT.
         self.known_scales = {}
 
         self.ctx = zmq.Context()
@@ -6235,6 +7524,10 @@ class PoseServer:
         # (see MODEL_CHECK_FAILS).
         self.still_motions = [None] * len(points)
         self.holding = [False] * len(points)
+        # Tracked through since then, a ruled-out turn undone, and the ways
+        # round to put in doubt again (LOCK_CONTINUITY_MAX_GAP_S).
+        self.track_gaps, self.ruled_undoing = [None] * len(points), [None] * len(points)
+        self.binding_reopen = {}
         self.pose_priors, self.last_fitted = {}, {}
         # Each part's hint: the other located parts' scale, where they share
         # one (LOCATE_SCALE_AGREE), for a part too hidden to measure its own
@@ -6303,7 +7596,8 @@ class PoseServer:
             fit_model_box, models[index], views[index], K, through=cut[index],
             scale_hint=self.scale_hints[index], located=getattr(self, "locate_shapes", {}).get(index),
             image=rgb, known_shape=self.shape_hints[index], budget=MODEL_INIT_FIT_BUDGET_SEC,
-            anchors=click_pixels(points[index], labels[index])) for index in fitting]
+            anchors=click_pixels(points[index], labels[index]),
+            silhouette=None if BASELINE else masks[index]) for index in fitting]
         if meanwhile is None or not calls:
             fits = dict(zip(fitting, side_by_side(calls)))
         else:
@@ -6504,7 +7798,7 @@ class PoseServer:
                 retry_mesh_fit, self.models[index], mask, metres, np.array(frame.intrinsics, copy=True),
                 others_region(index, regions), self.scale_hints[index],
                 getattr(self, "locate_shapes", {}).get(index), np.array(frame.rgb, copy=True),
-                self.known_shape(self.models[index]), self.frame_anchor(index, frame, motion))
+                self.known_shape(self.models[index]), self.frame_anchor(index, frame, motion), not BASELINE)
             self.mesh_fit_job = (future, index, self.mesh_session, capture_inverse, frame.id)
             print(f"[server] object {index}: retrying mesh pose on frame {frame.id}", flush=True)
         except Exception as exc:
@@ -6586,6 +7880,8 @@ class PoseServer:
             self.lost_said = set()
         if not hasattr(self, "last_fitted"):
             self.last_fitted = {}
+        if getattr(self, "binding_reopen", None) is None:
+            self.binding_reopen = {}
         checks = [functools.partial(self.check_carried_mesh, index, model, motions, frame, regions, masks,
                                     metres, K, lost, fails, withheld, corrections)
                   for index, model in enumerate(models)]
@@ -6601,11 +7897,24 @@ class PoseServer:
         only, so the parts can be checked side by side (CARRIED_SIDE_BY_SIDE)."""
         if model is not None and model.fitted_pose is not None and lost[index]:
             self.lost_where_held(index, model, metres, K, frame.id)
+            try:
+                if not BASELINE and self.found_where_held(index, model, motions, frame, regions):
+                    fails[index] = 0
+                    withheld[index] = False
+                    corrections[index] = None
+                    gap = self.track_gaps[index]
+                    self.track_gaps[index] = {"lost": True, "time": None if gap is None else gap["time"]}
+                    return
+            except Exception:
+                traceback.print_exc()
         elif hasattr(self, "lost_said"):
             self.lost_said.discard(index)
         if model is None or model.fitted_pose is None or lost[index]:
             fails[index] = 0
             corrections[index] = None
+            if lost[index]:
+                gap = self.track_gaps[index]
+                self.track_gaps[index] = {"lost": True, "time": None if gap is None else gap["time"]}
             return
         try:
             motion = motions[index]
@@ -6613,6 +7922,9 @@ class PoseServer:
                 return
             carried = motion @ model.fitted_pose
             fit_id = getattr(model, "fitted_id", None)
+            # The ways round ruled out, undone only while tracked through (LOCK_CONTINUITY_MAX_GAP_S).
+            ruled, continuous = self.ruled_turns(index, model), self.tracked_through(index, frame)
+            still_before = self.still_motions[index]
             kept = corrections[index]
             start = carried @ kept[1] if kept is not None and kept[0] == fit_id else carried
             mask = self.without_robot(without_others(np.asarray(masks[index]) > 0, index, regions))
@@ -6626,7 +7938,8 @@ class PoseServer:
                     token = _model_token(model, heavy)
                     found = _check_pool.submit(_check_worker_run, FIT_SHIP_DIR, token, light, (
                         mask, frame.depth, frame.depth_factor, K, through, anchors, carried, start,
-                        self.still_motions[index], bool(self.holding[index]), BASELINE)).result()
+                        self.still_motions[index], bool(self.holding[index]), BASELINE,
+                        ruled, continuous)).result()
                 except Exception as exc:
                     print(f"[server] object {index}: its check in a worker failed ({type(exc).__name__}: "
                           f"{exc}); made here", flush=True)
@@ -6650,13 +7963,17 @@ class PoseServer:
                 corrections[index] = (model.fitted_id, np.linalg.inv(motion @ model.fitted_pose) @ pose)
                 motions[index] = pose @ np.linalg.inv(model.fitted_pose)
                 self.still_motions[index] = motions[index].copy()
+                self.tracked_on(index, model, frame, continuous, ruled, still_before, pose, found.get("undone"),
+                                fit_id)
+                if not BASELINE:
+                    self.top_up_points(index, frame, motions[index])
                 why = ""
                 fails[index] = 0
                 withheld[index] = False
                 return
             fit = (None if found is not None and not found["fit"] else
                    carried_view(model, mask, metres, K, through, anchors))
-            pose, held_here = start, False
+            pose, held_here, undone = start, False, None
             if fit is not None:
                 pose, cost = correct_carried_pose(fit, model, start)
                 move, turn = correction_size(model, carried, pose)
@@ -6676,8 +7993,14 @@ class PoseServer:
                         # Held, the motion must fit better to carry it again.
                         better = (held_cost <= cost + MODEL_CORRECT_MIN_GAIN if self.holding[index]
                                   else held_cost < cost - MODEL_CORRECT_MIN_GAIN)
+                        if better and keeps_tracked_turn(model, last, pose, cost, held_cost, ruled, continuous,
+                                                         self.holding[index]):
+                            better = False
                         if better and not carried_fit_rejection(model, held, mask, metres, K, fit=fit):
                             pose, cost, held_here = held, held_cost, True
+                if continuous and ruled and still is not None and not held_here:
+                    pose, cost, undone = undo_ruled_turn(fit, model, pose, cost, still @ model.fitted_pose, ruled,
+                                                         mask, metres, K)
             corrections[index] = (fit_id, np.linalg.inv(carried) @ pose)
             why = carried_fit_rejection(model, pose, mask, metres, K, fit=fit) if fit is not None else ""
             if held_here and not why and not self.holding[index]:
@@ -6715,6 +8038,9 @@ class PoseServer:
             else:
                 motions[index] = pose @ np.linalg.inv(model.fitted_pose)
                 self.still_motions[index] = motions[index].copy()
+                self.tracked_on(index, model, frame, continuous, ruled, still_before, pose, undone, fit_id)
+                if not BASELINE:
+                    self.top_up_points(index, frame, motions[index])
         except Exception:
             traceback.print_exc()
             return
@@ -6732,6 +8058,60 @@ class PoseServer:
             self.model_errors[index] = (f"the carried mesh pose no longer fits the view ({why}); "
                                         "fitting it again")
             print(f"[server] object {index}: {self.model_errors[index]}", flush=True)
+
+    def ruled_turns(self, index, model):
+        """[(id, turn)]: the ways round of object `index`'s binding ruled out,
+        each a turn relative to its published pose; empty under BASELINE, for
+        a binding not this fit's, or none ruled out. See
+        LOCK_CONTINUITY_MAX_GAP_S."""
+        bindings = getattr(self, "bindings", None) or []
+        binding = bindings[index] if index < len(bindings) else None
+        if BASELINE or binding is None or binding.fit_id != getattr(model, "fitted_id", None):
+            return []
+        return [(binding.ids[k], binding.turns[k].copy()) for k in range(1, len(binding.turns))
+                if not binding.alive[k]]
+
+    def tracked_through(self, index, frame):
+        """Whether object `index` has been tracked through since its fit was
+        last on the part: not lost since, and that no more than
+        LOCK_CONTINUITY_MAX_GAP_S before `frame` (where both have a time)."""
+        gap = self.track_gaps[index]
+        if gap is None:
+            return True
+        if gap["lost"]:
+            return False
+        now = _frame_time(frame)
+        return gap["time"] is None or now is None or now - gap["time"] <= LOCK_CONTINUITY_MAX_GAP_S
+
+    def tracked_on(self, index, model, frame, continuous, ruled, last_motion, pose, undone, fit_id):
+        """Object `index`'s fit found on the part on `frame`, at `pose`: the
+        gap closed; a ruled-out turn undone said, once a run; and, not
+        tracked through (`continuous`), the way round that turn would be
+        undone to put in doubt again (binding_reopen, Binding.reopen()) where
+        `pose` is turned by one of `ruled` from where it was last on the part
+        (`last_motion`). See LOCK_CONTINUITY_MAX_GAP_S."""
+        self.track_gaps[index] = {"lost": False, "time": _frame_time(frame)}
+        if undone is not None:
+            if self.ruled_undoing[index] != undone:
+                print(f"[server] object {index}: the tracked motion turned it on frame {frame.id} by "
+                      f"{undone}, a way round ruled out, from where it was last on the part, and the view "
+                      f"does not tell the two apart; that turn undone while tracked through", flush=True)
+            self.ruled_undoing[index] = undone
+            return
+        if self.ruled_undoing[index] is not None:
+            print(f"[server] object {index}: its tracked motion no longer turned by {self.ruled_undoing[index]} "
+                  f"from frame {frame.id}", flush=True)
+            self.ruled_undoing[index] = None
+        if continuous or not ruled or last_motion is None or getattr(model, "fitted_id", None) != fit_id:
+            return
+        found = ruled_turn_of(model, last_motion @ model.fitted_pose, pose, ruled)
+        if found is None:
+            return
+        ident, T = found
+        self.binding_reopen[index] = (fit_id, np.linalg.inv(T), ident)
+        print(f"[server] object {index}: found again on frame {frame.id} after tracking was lost, turned by "
+              f"{ident}, a way round ruled out, from where it was last on the part; sent as tracked, the way "
+              f"round undoing that turn in doubt again", flush=True)
 
     def carried_axial(self, model, fit, pose, mask, metres, K):
         """For a part round about its long box axis, the carried pose slid
@@ -6772,8 +8152,12 @@ class PoseServer:
             traceback.print_exc()
 
     def object_state(self, count):
-        """The per-object state of MODEL_CHECK_FAILS's holds, made where missing."""
-        for name, empty in (("still_motions", None), ("holding", False)):
+        """The per-object state of MODEL_CHECK_FAILS's holds, made where missing;
+        and of LOCK_CONTINUITY_MAX_GAP_S's: whether tracked through since the
+        fit was last on the part (track_gaps: None, or {"lost", "time"}), and
+        whether a ruled-out turn is being undone (ruled_undoing)."""
+        for name, empty in (("still_motions", None), ("holding", False), ("track_gaps", None),
+                            ("ruled_undoing", None)):
             kept = getattr(self, name, None)
             if kept is None or len(kept) != count:
                 setattr(self, name, [empty] * count)
@@ -6971,6 +8355,12 @@ class PoseServer:
                 # where the robot holds it (HOLD_PRIOR_SOURCE, prior_region()).
                 held = prior["pose"] if prior["source"] == HOLD_PRIOR_SOURCE else None
                 view = self.frame_view(index, frame, regions, model, prior=held)
+                if (prior["source"] == PERSON_PRIOR_SOURCE and current is not None
+                        and not self.model_withheld[index]):
+                    # The person's word: taken as said (PERSON_PRIOR_SOURCE).
+                    motions[index] = self.take_person_way(index, current, view, motions[index], prior)
+                    print(f"[server] object {index}: pose prior {prior['status']} ({prior['why']})", flush=True)
+                    continue
                 if view is None:
                     prior["why"] = f"too little of it in view on frame {frame.id}"
                     continue
@@ -6989,6 +8379,9 @@ class PoseServer:
                 if current is None or self.model_withheld[index]:
                     self.take_prior_as_fit(index, model, view, pose_p, motion, prior)
                     motions[index] = motion
+                    if prior["source"] == PERSON_PRIOR_SOURCE:
+                        # The person's word: the new fit's way round, chosen by them.
+                        self.choose_person_way(index, self.fitted_models[index])
                     continue
                 pose_c = motion @ current.fitted_pose
                 if same_way(current, pose_c[:3, :3], pose_p[:3, :3]):
@@ -7043,7 +8436,8 @@ class PoseServer:
         _, mask, metres, K = view
         model = copy.copy(self.models[index])
         seen = observe(mask, metres, K)
-        fit, reason = (fit_model_box(model, seen, K, known_shape=self.known_shape(model))
+        fit, reason = (fit_model_box(model, seen, K, known_shape=self.known_shape(model),
+                                     silhouette=None if BASELINE else mask)
                        if seen is not None else (None, "too little depth where it is held"))
         if fit is None or model.fitted_quality != "fit":
             prior.update(status="refused", why=f"in the hand on frame {frame.id}, "
@@ -7065,6 +8459,60 @@ class PoseServer:
         self.model_corrections[index] = None
         self.__dict__.setdefault("hold_seen", {})[index] = frame.id
         prior.update(status="adopted", why=f"fitted in the hand on frame {frame.id}: {fit[2]}")
+
+    def take_person_way(self, index, current, view, motion, prior):
+        """The person's word of how the object lies (a PERSON_PRIOR_SOURCE
+        prior), its fit `current` carried by `motion`: taken as said. The
+        prior corrected on this frame's `view` where that keeps it the same
+        way round, else as it came; published that way round -- added to the
+        binding, or revived where ruled out, and turned to -- and chosen by
+        the person, the rest ruled out. Returns the motion."""
+        motion = np.asarray(motion, dtype=np.float64)
+        pose_c = motion @ current.fitted_pose
+        pose_p = np.asarray(prior["pose"], dtype=np.float64)
+        if view is not None:
+            best, _ = self.best_on_view(current, view, [("prior", pose_p)])
+            if best is not None and same_way(current, best[1][:3, :3], pose_p[:3, :3]):
+                pose_p = best[1]
+        binding = self.bindings[index] if getattr(self, "bindings", None) else None
+        if binding is None or binding.fit_id != current.fitted_id:
+            binding = Binding(current, binding if binding is not None
+                              and binding.model.model_id == current.model_id else None)
+            if getattr(self, "bindings", None) is None or len(self.bindings) != len(self.fitted_models):
+                self.bindings = [None] * len(self.fitted_models)
+            self.bindings[index] = binding
+        if same_way(current, pose_c[:3, :3], pose_p[:3, :3]):
+            prior.update(status="adopted", why="the person's word, the fit's way round: chosen as said")
+        else:
+            turn = np.linalg.inv(pose_c) @ pose_p
+            k = binding.add(turn)
+            if k is None:
+                k = next(j for j, T in enumerate(binding.turns) if same_way(current, T[:3, :3], turn[:3, :3]))
+            binding.alive[k], binding.ruled[k] = True, None
+            if k:
+                self.turn_binding(index, current, binding, k)
+            prior.update(status="adopted", why="the person's word: published the way round they said")
+            fitted = self.fitted_models[index]
+            motion = pose_p @ np.linalg.inv(fitted.fitted_pose)
+            self.still_motions[index] = motion.copy()
+        self.choose_person_way(index, self.fitted_models[index])
+        return motion
+
+    def choose_person_way(self, index, model):
+        """The published way round of `model` (object `index`) chosen by the
+        person, every other ruled out: a binding made for it where it has
+        none of this fit."""
+        if getattr(self, "bindings", None) is None or len(self.bindings) != len(self.fitted_models):
+            self.bindings = [None] * len(self.fitted_models)
+        binding = self.bindings[index]
+        if binding is None or binding.fit_id != model.fitted_id:
+            binding = self.bindings[index] = Binding(model, binding if binding is not None
+                                                     and binding.model.model_id == model.model_id else None)
+        binding.alive[0], binding.ruled[0] = True, None
+        binding.choose(binding.ids[0], "person")
+        model.fitted_doubts, model.fitted_unlikely = [], []
+        model.fitted_spin_doubt = model.fitted_ends_doubt = None
+        self.say(f"object {index}: way round {binding.ids[0]} chosen by the person (their pose prior)")
 
     def take_prior_as_fit(self, index, model, view, pose, motion, prior):
         """A pose prior on the part where the object has no fit on it: the
@@ -7137,6 +8585,14 @@ class PoseServer:
                 else:
                     for d in model_doubts(model):
                         binding.add(d)
+                # Found again after a loss turned by a way round ruled out
+                # (tracked_on()): the way round undoing it in doubt again.
+                reopen = (getattr(self, "binding_reopen", None) or {}).pop(index, None)
+                if reopen is not None and reopen[0] == model.fitted_id:
+                    k = binding.reopen(reopen[1], "reopened after tracking was lost")
+                    if k is not None:
+                        self.say(f"object {index}: way round {binding.ids[k]} (undoing {reopen[2]}) in doubt "
+                                 "again after tracking was lost: for the views, else the person, to settle")
                 chosen = pending.pop(index, None)
                 if chosen is not None:
                     ident, by = chosen if isinstance(chosen, tuple) else (chosen, "person")
@@ -7154,11 +8610,12 @@ class PoseServer:
                     # (Binding.observe() would not look at it again: its view not made.)
                     mask = self.without_robot(without_others(np.asarray(masks[index]) > 0, index, regions))
                     fit = carried_view(model, mask, metres, K, others_region(index, regions),
-                                       self.frame_anchor(index, frame, motion))
+                                       self.frame_anchor(index, frame, motion), getattr(frame, "rgb", None))
                     if fit is not None:
                         at_rest = robot is None or robot.shape != fit.grown.shape or not (fit.grown & robot).any()
                         if binding.observe(fit, motion @ model.fitted_pose, at_rest):
                             self.say_ends(index, binding, rank)
+                            self.say_texture(index, binding)
                 # Not a kept fit's (carry_kept_fits()): its ways round were
                 # weighed on the views before, this one among them.
                 if rank and len(binding.living()) > 1 and index not in (getattr(self, "kept_fits", None) or ()):
@@ -7206,6 +8663,13 @@ class PoseServer:
                 verdict = (f"a vote for {binding.ids[j] if r['winner'] == 'j' else binding.ids[k]}" if r["winner"]
                            else f"no vote: {r['why']}")
                 self.say(f"object {index}: ends' {kind}s {binding.ids[j]} / {binding.ids[k]}: {told}; {verdict}")
+
+    def say_texture(self, index, binding):
+        """The last frame's colour scores of the ways round (Binding.vote_texture())."""
+        scores = getattr(binding, "last_texture", None) or {}
+        if any(sc is not None for sc in scores.values()):
+            told = ", ".join(f"{binding.ids[k]} {'-' if sc is None else f'{sc:.2f}'}" for k, sc in sorted(scores.items()))
+            self.say(f"object {index}: the mesh's colours on the ways round: {told}")
 
     def other_way_on(self, index, model, fit, pose, mask, metres, K, why):
         """Where the published way round, corrected to `pose`, is off the part
@@ -7485,6 +8949,56 @@ class PoseServer:
             except Exception:
                 continue
 
+    def outline_masks(self, frame):
+        """`frame`'s masks, one per object, on every MODEL_OUTLINE_STEP-th pixel
+        each way (bool, cut on the GPU where they are there), and the robot's
+        pixels on that grid or None; made once a frame. None without masks."""
+        cache = frame.__dict__ if hasattr(frame, "__dict__") else {}
+        key = ("outline_masks", MODEL_OUTLINE_STEP)
+        if key in cache:
+            return cache[key]
+        step, out = MODEL_OUTLINE_STEP, None
+        try:
+            raw = getattr(frame, "mask", None)
+            if raw is not None:
+                raw = raw[..., ::step, ::step]
+                raw = raw.detach().cpu().numpy() if hasattr(raw, "detach") else np.asarray(raw)
+                if raw.ndim == 4 and raw.shape[1] == 1:
+                    raw = raw[:, 0]
+                if raw.ndim == 3:
+                    robot = getattr(self, "track_robot", None)
+                    robot = (None if robot is None or robot[::step, ::step].shape != raw.shape[1:]
+                             else np.asarray(robot[::step, ::step], dtype=bool))
+                    out = (raw > 0, robot)
+        except Exception:
+            out = None
+        cache[key] = out
+        return out
+
+    def outline_check(self, index, model, pose, linear, frame):
+        """mesh_outline_check() of object `index`'s mesh as published on `frame`
+        against its mask, less the robot's and the other parts' pixels;
+        logged every MODEL_OUTLINE_LOG_EVERY frames. None without a mask."""
+        made = self.outline_masks(frame)
+        if made is None:
+            return None
+        masks, robot = made
+        if index >= len(masks):
+            return None
+        others = np.delete(masks, index, axis=0).any(axis=0) if len(masks) > 1 else None
+        exclude = others if robot is None else (robot if others is None else others | robot)
+        try:
+            out = mesh_outline_check(model, np.asarray(pose, np.float64), linear, frame.intrinsics,
+                                     masks[index], exclude)
+        except Exception:
+            return None
+        if out is not None and frame.id % MODEL_OUTLINE_LOG_EVERY == 0:
+            share = lambda x: "-" if x is None else f"{x:.0%}"
+            print(f"[server] object {index}: mesh outline on frame {frame.id}: IoU {out['iou']:.2f} with its "
+                  f"mask, {share(out['outside'])} of it outside the mask, {share(out['uncovered'])} of the "
+                  f"mask uncovered", flush=True)
+        return out
+
     def bboxes(self, motions, frame):
         """Per-object boxes; a failure yields None for that box, never a failed reply.
 
@@ -7524,6 +9038,11 @@ class PoseServer:
                                   # whether its ends are alike.
                                   model_symmetry={"axis": axis,
                                                   "ends": bool(getattr(model, "ends_alike", False))})
+                    # The pose as published against the part's mask (MODEL_OUTLINE_STEP).
+                    outline = self.outline_check(index, model, pose @ held, result["model_linear"], frame)
+                    if outline is not None:
+                        result["model_outline"] = outline
+                        self.note_session_scale(model, outline)
                     axial = getattr(model, "carried_axial", None) or getattr(model, "fitted_axial", None)
                     if axial is not None:
                         # Which ends of its length the view showed (_ModelFit.axial()):
@@ -7707,6 +9226,97 @@ class PoseServer:
         reply says it has no mesh pose."""
         return [bool(lost or bboxes[index] is None) for index, lost in enumerate(tracking_lost)]
 
+    def session_scale(self, model):
+        """The overall size `model`'s mesh was tracked at in this run
+        (LOCATE_SESSION_SCALE_SLACK), or None."""
+        kept = (getattr(self, "session_scales", None) or {}).get(getattr(model, "model_id", None))
+        return float(np.median(kept)) if kept else None
+
+    def note_session_scale(self, model, outline):
+        """A published mesh's size remembered where its outline covers its
+        mask (LOCATE_SESSION_MIN_IOU)."""
+        ident = getattr(model, "model_id", None)
+        if (ident is None or outline is None or outline["iou"] < LOCATE_SESSION_MIN_IOU
+                or getattr(model, "fitted_scale", None) is None):
+            return
+        kept = self.__dict__.setdefault("session_scales", {}).setdefault(
+            ident, collections.deque(maxlen=LOCATE_SESSION_SCALES))
+        kept.append(_overall(fitted_axis_scale(model)))
+
+    def registered_now(self):
+        """Per object, how many points the front end registered it on the
+        frame just stepped (None where it does not say)."""
+        try:
+            fe = self.pipeline.hist_fe_results[-1]
+            stats = getattr(fe, "reg_stats", None) or {}
+            out = []
+            for index in range(len(self.pipeline.objects)):
+                pts = (stats.get(index) or {}).get("correspond_curr3d")
+                out.append(None if pts is None else int(np.asarray(pts).reshape(-1, 3).shape[0]))
+            return out
+        except Exception:
+            return None
+
+    def objects_points(self, frame):
+        """registered_now() as of stepping `frame` (stepped_points), else now."""
+        kept = (getattr(self, "stepped_points", None) or {}).get(getattr(frame, "id", None))
+        return list(kept) if kept is not None else self.registered_now()
+
+    def top_up_points(self, index, frame, motion):
+        """Object `index`, its mesh pose checked on the part on `frame` at
+        `motion`: points sampled afresh on its mask there where it was
+        registered on fewer than TOPUP_MIN_POINTS (TOPUP_EVERY_FRAMES)."""
+        counts = self.objects_points(frame)
+        if not counts or index >= len(counts) or counts[index] is None or counts[index] >= TOPUP_MIN_POINTS:
+            return
+        last = self.__dict__.setdefault("topped_up", {}).get(index)
+        if last is not None and 0 <= frame.id - last < TOPUP_EVERY_FRAMES:
+            return
+        if index in (getattr(self, "reseed_requests", None) or {}):
+            return
+        self.topped_up[index] = frame.id
+        self.__dict__.setdefault("reseed_requests", {})[index] = (frame, np.asarray(motion, np.float64).copy())
+        print(f"[server] object {index}: {counts[index]} points registered on frame {frame.id} "
+              f"< {TOPUP_MIN_POINTS}; its points topped up at its checked mesh pose", flush=True)
+
+    def found_where_held(self, index, model, motions, frame, regions):
+        """Object `index`, lost to the tracker, its mesh fitted: found again
+        where it was last on the part (FOUND_MIN_IOU) -- sent as seen on
+        `frame` (hold_seen), the tracker started again there. Whether found."""
+        tried = self.__dict__.setdefault("found_tried", {})
+        last = tried.get(index)
+        if last is not None and 0 <= frame.id - last < MASK_TRUST_RESEED_FRAMES:
+            return False
+        tried[index] = frame.id
+        candidates = []
+        still = self.still_motions[index] if index < len(self.still_motions) else None
+        if still is not None:
+            candidates.append(("where it was last seen on the part", still @ model.fitted_pose))
+        motion = np.asarray(motions[index], dtype=np.float64)
+        if motion.shape == (4, 4) and np.isfinite(motion).all():
+            candidates.append(("where the tracker left it", motion @ model.fitted_pose))
+        if not candidates:
+            return False
+        view = self.frame_view(index, frame, regions, model)
+        if view is None:
+            return False
+        best, _ = self.best_on_view(model, view, candidates)
+        if best is None:
+            return False
+        label, pose, cost = best
+        fit, mask, metres, K = view
+        step = MODEL_OUTLINE_STEP
+        outline = mesh_outline_check(model, pose, model.fitted_linear, K, mask[::step, ::step])
+        if outline is None or outline["iou"] < FOUND_MIN_IOU:
+            return False
+        motions[index] = pose @ np.linalg.inv(model.fitted_pose)
+        self.still_motions[index] = motions[index].copy()
+        self.__dict__.setdefault("hold_seen", {})[index] = frame.id
+        self.__dict__.setdefault("reseed_requests", {})[index] = (frame, motions[index].copy())
+        print(f"[server] object {index}: found again on frame {frame.id} by its mesh {label} (cost {cost:.3f}, "
+              f"outline IoU {outline['iou']:.2f} with its mask); the tracker started again there", flush=True)
+        return True
+
     def note_last_fits(self, motions, lost):
         """Each mesh's fit as last seen on its part -- not lost, nor withheld
         off it -- with its pose in the camera then: what an init sent again
@@ -7873,6 +9483,10 @@ class PoseServer:
             self.pipeline.add_user_points(meta["points"], meta["labels"])
             stepped.append(np.asarray(self.pipeline.step(frame), dtype=np.float64))
 
+        # Each init measures its parts afresh: the shapes measured before are
+        # forgotten (KNOWN_SCALES_PER_INIT).
+        if KNOWN_SCALES_PER_INIT:
+            self.known_scales = {}
         # The first frame tracked while the meshes are fitted (INIT_STEP_WITH_FITS).
         self.boxes = self.fit_boxes(rgb, depth / depth_factor, K, meta["points"], meta["labels"],
                                     models, required, located, robot, carried,
@@ -8012,6 +9626,11 @@ class PoseServer:
         for index in pending:
             if models[index] is None:
                 raise ValueError(f"object {index}: no click and no usable mesh to locate it by")
+            # The size it was tracked at in this run (LOCATE_SESSION_SCALE_SLACK).
+            models[index].session_scale = self.session_scale(models[index])
+            if models[index].session_scale is not None and models[index].known_scale is None:
+                self.say(f"object {index}: looked for at {models[index].session_scale:.3f} of its mesh, the size "
+                         f"it was tracked at, x{LOCATE_SESSION_SCALE_SLACK} either way")
         clicked_taken = taken.copy()
         grown = taken.copy()             # the located parts in it grown (LOCATE_REGION_GROW_PX)
         located, notes, fitted, round_, rest = {}, {}, {}, 0, False
@@ -8022,9 +9641,12 @@ class PoseServer:
             progress = False
             for index in list(pending):
                 why = []
+                session = getattr(models[index], "session_scale", None)
+                within = (None if session is None or models[index].known_scale is not None else
+                          (session / LOCATE_SESSION_SCALE_SLACK, session * LOCATE_SESSION_SCALE_SLACK))
                 click, region, note, fit = locate_with_mesh(models[index], proposals, metres, K,
                                                             clicked, taken, robot, why, rest, grown=grown,
-                                                            image=rgb, kept=fits_made)
+                                                            image=rgb, kept=fits_made, scales=within)
                 for which, said in sorted(why):
                     self.say(f"  object {index}{f' (round {round_})' if round_ > 1 else ''}"
                              f"{', what is left of proposals' if rest else ''}, {sources[which]} "
@@ -8387,6 +10009,7 @@ class PoseServer:
             depth_factor=float(meta["depth_factor"]),
             timestamp=meta.get("timestamp", time.time()),
         )
+        self.reseed_found()
         motions = np.asarray(self.pipeline.step(frame), dtype=np.float64)
         return frame, motions
 
@@ -8403,6 +10026,8 @@ class PoseServer:
         regions = self.carried_regions(motions, frame)
         views = self.surface_views(motions, frame, regions) if frame.id % SURFACE_EVERY == 0 else None
         motions = self.check_carried_meshes(motions, frame, regions)
+        # Corrected to, or found again at, the box of SAM2's mask where it is trusted.
+        motions = self.trust_mask_boxes(motions, frame, regions)
         # The robot's poses of parts it set down (MODEL_CHECK_FAILS).
         self.take_priors(meta, frame.id)
         motions = self.apply_priors(motions, frame, regions)
@@ -8430,6 +10055,519 @@ class PoseServer:
         motions = self.smoother(motions, sizes)
         return motions @ self.anchors, frame, motions
 
+    def trust_mask_boxes(self, motions, frame, regions=None):
+        """Each object's pose corrected to, or found again at, its mask's box
+        where that box is trusted (MASK_TRUST_SIMILARITY). Returns the
+        motions. Changes nothing of the pipeline: a part found again is
+        started again on it before the next frame is stepped (reseed_found())."""
+        motions = np.array(motions, dtype=np.float64)
+        boxes = self.boxes or []
+        if BASELINE or not boxes or MASK_TRUST_SIMILARITY > 1.0:
+            return motions
+        try:
+            h, w = frame.depth.shape
+            masks = as_numpy(getattr(frame, "mask", None))
+            if masks is not None and masks.ndim == 4 and masks.shape[1] == 1:
+                masks = masks[:, 0]
+            if masks is None or masks.ndim != 3 or masks.shape[1:] != (h, w):
+                return motions
+            metres = frame_metres(frame)
+            K = np.asarray(frame.intrinsics, dtype=np.float64)
+            lost = self.objects_lost(frame)
+        except Exception:
+            return motions
+        state = getattr(self, "mask_trust", None)
+        if state is None or state[0] != getattr(self, "mesh_session", 0):
+            state = self.mask_trust = (getattr(self, "mesh_session", 0), {})
+        for index, box in enumerate(boxes):
+            if box is None or index >= len(masks) or index >= len(motions) or index >= len(lost):
+                state[1].pop(index, None)
+                continue
+            entry = state[1].setdefault(index, {"ref": None, "trusted_at": [], "similarity": None,
+                                                "trusted": False, "frame": None, "said": None,
+                                                "recovered": None})
+            try:
+                self.trust_mask_box(index, box, entry, motions, frame, regions, masks[index], metres, K,
+                                    lost[index])
+            except Exception:
+                traceback.print_exc()
+        return motions
+
+    def trust_mask_box(self, index, box, entry, motions, frame, regions, mask, metres, K, lost):
+        """trust_mask_boxes() for object `index`, its state `entry`."""
+        T0, extent0 = box
+        motion = np.asarray(motions[index], dtype=np.float64)
+        seen_held = (getattr(self, "hold_seen", None) or {}).get(index) == frame.id
+        tracked = (not lost or seen_held) and motion.shape == (4, 4) and np.isfinite(motion).all()
+        # The box the reply sends; lost, the last one sent before.
+        if tracked:
+            entry["ref"] = motion @ T0
+        if entry.get("tracked") != tracked:
+            entry["tracked"], entry["said"] = tracked, None
+        ref = entry["ref"]
+        entry.update(similarity=None, trusted=False, frame=frame.id, recovered=None, guide=None)
+        now = _frame_time(frame)
+        now = time.monotonic() if now is None else now
+        if tracked:
+            entry["trusted_at"] = []
+        else:
+            # Lost: the frames its box was trusted on, the last MASK_TRUST_WINDOW_S.
+            entry["trusted_at"] = [t for t in entry.get("trusted_at", []) if 0 <= now - t <= MASK_TRUST_WINDOW_S]
+        mask = self.without_robot(without_others(np.asarray(mask) > 0, index, regions))
+        # Tracked, along the axes of the box sent (MASK_BOX_AXES); lost, its own.
+        axes = ref[:3, :3] if MASK_BOX_AXES and tracked and ref is not None else None
+        fitted = (mask_depth_box(mask, metres, K, axes)
+                  if ref is not None and mask.sum() >= MIN_BOX_POINTS else None)
+        if fitted is None:
+            entry["guide_run"], entry["guide_seen"] = 0, []
+            entry.pop("history", None)
+            if not tracked and ref is not None:
+                self.say_lost_box(index, frame, f"no box of its mask's depth ({int(mask.sum())} px)", entry)
+            return
+        T_mask, extent_mask, _ = fitted
+        # Smoothed as the box drawn is (smooth_mask_boxes()): one frame's
+        # extents swing with a fast move's blur and the depth's noise.
+        T_mask, extent_mask = smoothed_box(entry.setdefault("history", {}), 0, T_mask, extent_mask)
+        entry["similarity"] = similarity = box_similarity(extent_mask, extent0)
+        ways = aligned_mask_boxes(T_mask, extent_mask, ref, extent0)
+        if similarity < MASK_TRUST_SIMILARITY or not ways:
+            if not tracked:
+                self.say_lost_box(index, frame, f"alike {similarity:.3f}, not trusted (under "
+                                                f"{MASK_TRUST_SIMILARITY})", entry)
+            if tracked:
+                self.guide_scale(index, entry, motions, frame, regions, T_mask, extent_mask, ref, box)
+            else:
+                entry["guide_run"], entry["guide_seen"] = 0, []
+            return
+        entry["guide_run"], entry["guide_seen"] = 0, []
+        entry["trusted"] = True
+        if tracked:
+            self.correct_to_mask_box(index, entry, motions, frame, regions, ways[0], box, similarity)
+            return
+        # Trusted on MASK_TRUST_LOST_BOXES frames of the last MASK_TRUST_WINDOW_S,
+        # MASK_TRUST_LOST_SEC or more apart, this one among them: one frame
+        # not trusted between (a hand over it, the depth's noise) breaks nothing
+        # (2026-12-20: the tester trusted at 0.955, at 0.832 the frame after,
+        # the run begun again each time until the client sent the init again).
+        entry["trusted_at"].append(now)
+        ready = (len(entry["trusted_at"]) >= MASK_TRUST_LOST_BOXES
+                 and now - entry["trusted_at"][0] >= MASK_TRUST_LOST_SEC)
+        self.say_lost_box(index, frame, f"alike {similarity:.3f}, trusted ({len(entry['trusted_at'])} of the last "
+                                        f"{MASK_TRUST_WINDOW_S:.0f} s; {MASK_TRUST_LOST_BOXES} over "
+                                        f"{MASK_TRUST_LOST_SEC:.1f} s to match)"
+                          + ("; matching there" if ready else ""), entry)
+        if ready:
+            self.found_at_mask_box(index, entry, motions, frame, regions, ways, box, similarity)
+
+    def say_lost_box(self, index, frame, text, entry):
+        """Log, each frame object `index` is lost, what its mask's box tells."""
+        print(f"[server] object {index}: lost on frame {frame.id}; its mask's box {text}", flush=True)
+
+    def guide_scale(self, index, entry, motions, frame, regions, T_mask, extent_mask, ref, box):
+        """Object `index`, tracked, its mask's box (`T_mask`, `extent_mask`)
+        not trusted: where MASK_SCALE_MIN_SIDES or more of its sides are alike
+        the box sent's (`ref`; `box` the box sent, (T0, extent)) by
+        MASK_SCALE_SIDE_SIMILARITY or more (side_similarities()), it guides
+        the size: the pose set to it again, its mesh rescaled (rescale_mesh())
+        or, with none, its box the mask's."""
+        T0, extent0 = box
+        sides = side_similarities(extent_mask, extent0)
+        if int(np.sum(sides >= MASK_SCALE_SIDE_SIMILARITY)) < MASK_SCALE_MIN_SIDES:
+            entry["guide_run"], entry["guide_seen"] = 0, []
+            return
+        # The volume ratio, no longer a gate: kept for the log and the
+        # reply's "scale_guide" (mask_trust_replies()).
+        ratio = float(np.prod(np.abs(extent_mask)) / max(float(np.prod(np.abs(extent0))), 1e-18))
+        way = aligned_mask_boxes(T_mask, extent_mask, ref, extent0, similarity=0.0)[0]
+        entry["guide"] = ratio
+        entry["guide_sides"] = sides
+        entry["guide_run"] = entry.get("guide_run", 0) + 1
+        entry["guide_seen"] = (entry.get("guide_seen", []) + [way[3]])[-MASK_SCALE_BOXES:]
+        now = _frame_time(frame)
+        now = time.monotonic() if now is None else now
+        last = entry.get("guide_last")
+        if entry["guide_run"] < MASK_SCALE_BOXES or (last is not None and 0 <= now - last < MASK_SCALE_EVERY_S):
+            return
+        entry["guide_last"] = now
+        seen = np.median(np.array(entry["guide_seen"]), axis=0)
+        model = self.mesh_of(index)
+        if model is not None:
+            self.rescale_mesh(index, entry, model, motions, frame, regions, seen, ratio, way[0])
+            return
+        # No mesh fit (none, or not fitted yet): the box set to the mask's.
+        motion = np.asarray(motions[index], dtype=np.float64)
+        self.boxes[index] = (np.linalg.inv(motion) @ way[0], seen.copy())
+        entry["recovered"] = "rescaled"
+        print(f"[server] object {index}: its box set to its mask's on frame {frame.id} (sides alike "
+              f"{np.round(sides, 2).tolist()}, volume x{ratio:.2f}, "
+              f"alike {entry['similarity']:.3f}): {np.round(np.abs(extent0) * 1000, 1).tolist()} -> "
+              f"{np.round(seen * 1000, 1).tolist()} mm", flush=True)
+
+    def rescale_mesh(self, index, entry, model, motions, frame, regions, seen, ratio, T_mask=None):
+        """guide_scale() for a fitted mesh: its scale set by the mask box's
+        extents (`seen`, along the sent box's axes, the mesh's box axes),
+        about the box's centre, its proportions kept -- corrected and settled on the depth (_ModelFit.polish(), the scale
+        along each axis the view shows end to end free) and taken --
+        a new fit, its ways round carried (Binding) -- only where it fits
+        finely and better than the size sent by MODEL_CORRECT_MIN_GAIN.
+        Where two of the mask box's sides are the mesh's and the third is
+        short of it, both its ends in view and turned to the camera
+        (MASK_SCALE_END_SHOWN), that side is the mask box's
+        instead, about its centre (`T_mask`, the mask box aligned to the box
+        sent), and kept so (MASK_SCALE_MEASURED_SLACK)."""
+        view = self.frame_view(index, frame, regions, model)
+        if view is None:
+            return
+        fit, mask, metres, K = view
+        motion = np.asarray(motions[index], dtype=np.float64)
+        pose = motion @ model.fitted_pose
+        R, t = pose[:3, :3], pose[:3, 3]
+        s_c = fitted_axis_scale(model)
+        lo, hi = model.scale_range
+        target = np.clip(np.asarray(seen, np.float64) / np.maximum(model.extent, 1e-12), lo, hi)
+        stretch = max(float(model.stretch_max), 1.0)
+
+        def allowed(sc):
+            overall = _overall(sc)
+            return np.clip(np.clip(sc, overall / stretch, overall * stretch), lo, hi)
+
+        # Started at the mesh's proportions, at the median of the mask box's
+        # axes over the sent one's -- an axis seen short (an end out of sight)
+        # outvoted; each axis then set apart from them only as far as the
+        # depth shows it end to end (polish()). Not at the mask box's own
+        # proportions: what is seen of a part is short of it along an axis
+        # the view does not cover, and a fit started so kept it -- 2026-12-20:
+        # the tester, near square across (21 x 20 mm mesh), set 35 x 59 mm
+        # across for 0.11 of cost, its ends 20-50 mm off from then on, and
+        # contradicted by the view where it was found again.
+        centre = R @ (fit.linear(s_c) @ model.box[:3, 3]) + t
+
+        def start_at(s0, c0):
+            start = np.eye(4)
+            start[:3, :3], start[:3, 3] = R, c0 - R @ (fit.linear(s0) @ model.box[:3, 3])
+            started, _ = correct_carried_pose(fit, model, start, scale=s0)
+            return started
+
+        # The side the mask box measures (MASK_SCALE_MEASURED_SLACK): two
+        # sides alike the mesh's, the third short of it -- along the mesh's box
+        # axes, side by side -- and the view showing both its ends. A side
+        # with an end turned from the camera is short in any mask box: it is
+        # not set by it, nor made smaller by the polish.
+        shown = fit.ends_shown(R, t, s_c)
+        plan = [("its proportions kept", allowed(s_c * float(np.median(target / s_c))), centre, None, None)]
+        share = np.asarray(seen, np.float64) / np.maximum(s_c * model.extent, 1e-12)
+        alike = (share >= MASK_SCALE_SIDE_SIMILARITY) & (share <= 1.0 / MASK_SCALE_SIDE_SIMILARITY)
+        short = ~alike & (share < MASK_SCALE_SIDE_SIMILARITY)
+        if alike.sum() == 2 and short.sum() == 1:
+            j = int(np.flatnonzero(short)[0])
+            s_m = s_c.copy()
+            s_m[j] = target[j]
+            s_m = allowed(s_m)
+            axis = R @ model.box[:3, j]
+            c_m = centre
+            if T_mask is not None:
+                c_m = centre + axis * float((np.asarray(T_mask, np.float64)[:3, 3] - centre) @ axis)
+            length = np.round(np.asarray(seen, np.float64)[j] * 1000, 1)
+            if not shown[j]:
+                plan[0] = (plan[0][0] + f"; its axis {j} short in the mask box ({length} mm) "
+                           f"with an end turned from the camera", *plan[0][1:])
+            elif abs(s_m[j] / max(target[j], 1e-12) - 1.0) > 0.02:
+                plan[0] = (plan[0][0] + f"; its axis {j} not set to the mask box's {length} mm: past the "
+                           f"mesh's stretch", *plan[0][1:])
+            else:
+                started = start_at(s_m, c_m)
+                Rs, ts = started[:3, :3], started[:3, 3]
+                # Past both its ends nothing but the part and its support, and
+                # in view (ends_open()). Not ends_seen(): a mesh started short
+                # of the part has its end caps inside the part, behind its
+                # own surface -- a rendered tester lying in full view, its
+                # mask box 170 of 194 mm, had an end "hidden" so.
+                if fit.ends_open(Rs, ts, s_m)[j]:
+                    cap = np.full(3, np.inf)
+                    cap[j] = s_m[j] * (1.0 + MASK_SCALE_MEASURED_SLACK)
+                    # From the mask box's side and from the most it may grow
+                    # to, the better taken: the mask box falls short of a part
+                    # whose ends come down to the support (cut with it), and
+                    # the polish does not grow a side back out on its own.
+                    s_far = s_m.copy()
+                    s_far[j] = cap[j]
+                    label = f"its axis {j} the mask box's {length} mm, both its ends seen"
+                    plan = [(label, s_m, c_m, cap, started),
+                            (label + f", started {MASK_SCALE_MEASURED_SLACK:.0%} past it", allowed(s_far), c_m, cap,
+                             None)]
+                else:
+                    plan[0] = (plan[0][0] + f"; its axis {j} short in the mask box ({length} mm) "
+                               f"with an end out of sight", *plan[0][1:])
+        tried = []
+        for label, s0, c0, cap, started in plan:
+            started = start_at(s0, c0) if started is None else started
+            terms0 = fit.terms(s0, started[:3, :3], started[:3, 3], MODEL_SAMPLES, MODEL_FINE_POINTS)
+            if terms0 is None:
+                continue
+            R1, t1, terms1, s1 = fit.polish(s0, started[:3, :3], started[:3, 3], terms0, free_axes=True,
+                                            max_axes=cap, min_axes=np.where(shown, 0.0, s0))
+            if terms1 is None:
+                continue
+            # The sides seen grow back from a start too small, one with an end
+            # turned away has nothing to grow it: put back in proportion to
+            # them, or each rescale left it thinner. With none seen, as sent.
+            s1 = np.broadcast_to(np.asarray(s1, np.float64), (3,)).copy()
+            kept = s_c * (float(np.median((s1 / s_c)[shown])) if shown.any() else 1.0)
+            if (~shown & (s1 < kept * (1 - 1e-3))).any():
+                s2 = allowed(np.where(shown, s1, np.maximum(s1, kept)))
+                # Grown away from the camera: its near side lies on what is seen.
+                axes = R1 @ model.box[:3, :3]
+                c1 = R1 @ (fit.linear(s1) @ model.box[:3, 3]) + t1
+                c2 = c1 + axes @ (np.sign(axes.T @ c1) * (s2 - s1) * model.extent / 2)
+                t2 = c2 - R1 @ (fit.linear(s2) @ model.box[:3, 3])
+                terms2 = fit.terms(s2, R1, t2, MODEL_SAMPLES, MODEL_FINE_POINTS)
+                if terms2 is None:
+                    continue
+                R1, t1, terms1, s1 = fit.polish(s2, R1, t2, terms2, free_axes=True, max_axes=cap,
+                                                min_axes=np.where(shown, 0.0, s2))
+                if terms1 is None:
+                    continue
+                s1 = np.broadcast_to(np.asarray(s1, np.float64), (3,)).copy()
+            tried.append((label, R1, t1, terms1, s1))
+        if not tried:
+            self.say_scale(index, entry, f"too little of it in view at that size on frame {frame.id}")
+            return
+        how, R1, t1, terms1, s1 = min(tried, key=lambda item: item[3]["cost"])
+        current, _ = correct_carried_pose(fit, model, pose)
+        tc = fit.terms(s_c, current[:3, :3], current[:3, 3], MODEL_SAMPLES, MODEL_FINE_POINTS)
+        reason = model_pose_rejection(terms1, coarse=getattr(model, "fitted_quality", None) != "fit")
+        if not reason and tc is not None and not terms1["cost"] < tc["cost"] - MODEL_CORRECT_MIN_GAIN:
+            reason = f"the size sent fits as well (cost {terms1['cost']:.3f} against {tc['cost']:.3f})"
+        P1 = np.eye(4)
+        P1[:3, :3], P1[:3, 3] = R1, t1
+        if not reason:
+            reason = carried_fit_rejection(model, P1, mask, metres, K, fit=fit, scale=s1)
+        size = lambda sc: np.round(sc * model.extent * 1000, 1).tolist()
+        if reason:
+            self.say_scale(index, entry, f"rescaled to {size(s1)} mm ({how}), refused: {reason}")
+            return
+        model = copy.copy(model)
+        model.fitted_linear, model.fitted_scale = fit.linear(s1), _overall(s1)
+        model.fitted_pose = np.linalg.inv(motion) @ P1
+        model.fitted_id = uuid.uuid4().hex
+        B = model.box[:3, :3]
+        T = np.eye(4)
+        T[:3, :3] = model.fitted_pose[:3, :3] @ B
+        T[:3, 3] = model.fitted_pose[:3, :3] @ (model.fitted_linear @ model.box[:3, 3]) + model.fitted_pose[:3, 3]
+        self.boxes[index] = (T, s1 * model.extent)
+        self.fitted_models[index] = model
+        self.still_motions[index] = motion.copy()
+        for name in ("model_corrections", "sent_model_poses"):
+            kept = getattr(self, name, None)
+            if kept and index < len(kept):
+                kept[index] = None
+        # The shape measured, for the fits after (known_shape()).
+        known = self.__dict__.setdefault("known_scales", {})
+        known[model.model_id] = (known.get(model.model_id, []) + [s1.tolist()])[-LOCATE_KNOWN_SCALES:]
+        entry["recovered"] = "rescaled"
+        self.say_scale(index, entry, f"rescaled {size(s_c)} -> {size(s1)} mm ({how}) on frame {frame.id} (cost "
+                                     f"{terms1['cost']:.3f} against "
+                                     f"{'off the part' if tc is None else format(tc['cost'], '.3f')})", force=True)
+
+    def say_scale(self, index, entry, text, force=False):
+        """Log rescale_mesh()'s outcome for object `index`: taken always,
+        refused once a run of refusals."""
+        if force or entry.get("scale_said") != "refused":
+            sides = entry.get("guide_sides")
+            sides = "" if sides is None else f"sides alike {np.round(sides, 2).tolist()}, "
+            print(f"[server] object {index}: its mask's box guides its size ({sides}volume x{entry['guide']:.2f}, "
+                  f"alike {entry['similarity']:.3f}): {text}", flush=True)
+        entry["scale_said"] = None if force else "refused"
+
+    def correct_to_mask_box(self, index, entry, motions, frame, regions, way, box, similarity):
+        """Object `index`, tracked, its mask's box trusted (`way`, the
+        aligned_mask_boxes() least turned from the box sent): a part with no
+        mesh sent there; one fitted, its mesh started there (mask_box_starts()),
+        corrected on the view and taken where it fits better than the pose
+        sent by MODEL_CORRECT_MIN_GAIN, or that is off the part
+        (model_withheld). `box`: the init's box (T0, extent)."""
+        T0, extent0 = box
+        T_box = way[0]
+        motion_box = T_box @ np.linalg.inv(T0)
+        model = self.mesh_of(index)
+        if model is None:
+            # No mesh fit (none, or not fitted yet): the box itself, its centre
+            # moved only along the axes its mask's box spans (centre_on_seen_axes()).
+            T_ref = np.asarray(motions[index], dtype=np.float64) @ T0
+            T_seen, spans = centre_on_seen_axes(T_ref, extent0, T_box, way[3])
+            motions[index] = T_seen @ np.linalg.inv(T0)
+            entry["recovered"] = "corrected"
+            if entry["said"] != "corrected":
+                entry["said"] = "corrected"
+                moved = np.linalg.norm(T_seen[:3, 3] - T_ref[:3, 3]) * 1000
+                ratio = np.abs(np.asarray(way[3])) / np.maximum(np.abs(np.asarray(extent0)), 1e-12)
+                print(f"[server] object {index}: its box corrected to its mask's on frame {frame.id} (alike "
+                      f"{similarity:.3f}; moved {moved:.1f} mm along its axes {np.flatnonzero(spans).tolist()} "
+                      f"of 0-2, the mask's box spanning {np.round(ratio, 2).tolist()} of it)", flush=True)
+            return
+        # Within what the carried check's correction reaches, it has looked there.
+        move, turn = correction_size(model, motions[index] @ model.fitted_pose, motion_box @ model.fitted_pose)
+        if move <= correct_max_m(model) and turn <= MODEL_CORRECT_MAX_DEG:
+            return
+        view = self.frame_view(index, frame, regions, model)
+        if view is None:
+            return
+        best, _ = self.best_on_view(model, view, [("mask box", S @ np.linalg.inv(T0) @ model.fitted_pose)
+                                                  for S in mask_box_starts(T_box, way[3], extent0)])
+        if best is None:
+            return
+        _, pose_b, _ = best
+        scale = fitted_axis_scale(model)
+        pose_c = motions[index] @ model.fitted_pose
+        tc = view[0].terms(scale, pose_c[:3, :3], pose_c[:3, 3], *MODEL_CHECK_POINTS)
+        tb = view[0].terms(scale, pose_b[:3, :3], pose_b[:3, 3], *MODEL_CHECK_POINTS)
+        withheld = getattr(self, "model_withheld", None) or []
+        off = index < len(withheld) and withheld[index]
+        if tb is None or not (off or tc is None or tb["cost"] < tc["cost"] - MODEL_CORRECT_MIN_GAIN):
+            return
+        carried = motions[index] @ model.fitted_pose
+        motions[index] = pose_b @ np.linalg.inv(model.fitted_pose)
+        self.still_motions[index] = motions[index].copy()
+        corrections = getattr(self, "model_corrections", None)
+        if corrections is not None and index < len(corrections):
+            corrections[index] = (getattr(model, "fitted_id", None), np.linalg.inv(carried) @ pose_b)
+        if off:
+            self.model_withheld[index] = False
+            self.model_check_fails[index] = 0
+        entry["recovered"] = "corrected"
+        move, turn = correction_size(model, carried, pose_b)
+        if entry["said"] != "corrected":
+            entry["said"] = "corrected"
+            costs = f"cost {tb['cost']:.3f} against {'off the part' if tc is None else format(tc['cost'], '.3f')}"
+            print(f"[server] object {index}: corrected to its mask's box on frame {frame.id} (alike "
+                  f"{similarity:.3f}; moved {move * 1000:.1f} mm, turned {turn:.1f} deg; {costs})", flush=True)
+
+    def found_at_mask_box(self, index, entry, motions, frame, regions, ways, box, similarity):
+        """Object `index`, lost, its mask's box trusted long enough
+        (MASK_TRUST_LOST_SEC): matched there -- its mesh from the box's ways
+        round (`ways`, aligned_mask_boxes()), taken only where it fits finely;
+        a part with no mesh, the box -- sent as found on this frame
+        (hold_seen), and the tracker started again there (reseed_found()).
+        `box`: the init's box (T0, extent)."""
+        T0, extent0 = box
+        # A part with no mesh fit -- none, or its mesh not fitted yet (its box
+        # its points') -- is found at the box itself; its mesh's refit goes on.
+        model = self.mesh_of(index, relocating=True)
+        if model is None:
+            motion = ways[0][0] @ np.linalg.inv(T0)
+            has_mesh = (self.models[index] if index < len(self.models or []) else None) is not None
+            how = (f"its mask's box (alike {similarity:.3f}"
+                   + ("; its mesh not fitted, so the box" if has_mesh else "") + ")")
+        else:
+            view = self.frame_view(index, frame, regions, model)
+            if view is None:
+                self.say_mask_trust(index, entry, "refused", f"too little of it in view on frame {frame.id}")
+                return
+            # The box's ways round, the least turned from before the loss
+            # first: another taken only where the view tells it apart from
+            # that one (turn_margin()) -- a part near alike end for end fits
+            # either about as well, and it was last seen the nearer way.
+            scale = fitted_axis_scale(model)
+            chosen, why = None, {}
+            for k, (T, _, turn, seen) in enumerate(ways[:MASK_TRUST_WAYS]):
+                label = f"box way {k} ({turn:.0f} deg from before the loss)"
+                best, off = self.best_on_view(model, view, [(label, S @ np.linalg.inv(T0) @ model.fitted_pose)
+                                                            for S in mask_box_starts(T, seen, extent0)])
+                if best is None:
+                    why.update(off)
+                    continue
+                pose_k = best[1]
+                terms_k = view[0].terms(scale, pose_k[:3, :3], pose_k[:3, 3], MODEL_SAMPLES, MODEL_FINE_POINTS)
+                if terms_k is None:
+                    why[label] = "too little of it in view"
+                    continue
+                if chosen is None or terms_k["cost"] < chosen[2]["cost"] - turn_margin(chosen[2], terms_k):
+                    chosen = (label, pose_k, terms_k)
+            if chosen is None:
+                self.say_mask_trust(index, entry, "refused", "the mesh is off the part from each of the box's "
+                                    "ways round: " + "; ".join(f"{k}: {v}" for k, v in why.items()))
+                return
+            label, pose, terms = chosen
+            # Taken where its tracking would keep it -- on the part as the
+            # carried check judges it (carried_fit_rejection(), best_on_view()
+            # above) -- not by an init's acceptance: a mesh rougher than its
+            # part tracks with its points' side on it, and the view
+            # contradicting the rest of it (2026-12-20: the tester, tracked so
+            # for 280 frames, its mask's box trusted, refused every frame for
+            # a contradiction of 0.28 until the client sent the init again).
+            # Off it on later frames, the carried check withholds it as ever.
+            quality = model_pose_rejection(terms, coarse=True)
+            quality = "coarse: " + quality if quality else "within a coarse fit"
+            if self.fitted_models[index] is not model:
+                # Its fit dropped (MODEL_CHECK_FAILS): the last one's taken up again.
+                self.fitted_models[index] = model
+                self.model_errors[index] = None
+            motion = pose @ np.linalg.inv(model.fitted_pose)
+            self.still_motions[index] = motion.copy()
+            for name in ("model_withheld", "model_check_fails", "model_corrections"):
+                kept = getattr(self, name, None)
+                if kept is not None and index < len(kept):
+                    kept[index] = {"model_withheld": False, "model_check_fails": 0}.get(name)
+            how = (f"its mesh from its mask's box, {label}, cost {terms['cost']:.3f}, {quality} "
+                   f"(alike {similarity:.3f})")
+        motions[index] = motion
+        self.__dict__.setdefault("hold_seen", {})[index] = frame.id
+        # Once in MASK_TRUST_RESEED_FRAMES: the frames stepped before it still lost.
+        if entry.get("reseeded") is None or frame.id - entry["reseeded"] >= MASK_TRUST_RESEED_FRAMES:
+            entry["reseeded"] = frame.id
+            self.__dict__.setdefault("reseed_requests", {})[index] = (frame, motion.copy())
+        entry["recovered"] = "found"
+        self.say_mask_trust(index, entry, "found", f"found again on frame {frame.id} at {how}; "
+                                                   "the tracker started again there")
+
+    def say_mask_trust(self, index, entry, said, text):
+        """Log found_at_mask_box()'s outcome for object `index`, once a change."""
+        if entry["said"] != said:
+            entry["said"] = said
+            print(f"[server] object {index}: lost, its mask's box " + ("" if said == "untrusted" else "trusted: ")
+                  + text, flush=True)
+
+    def mesh_of(self, index, relocating=False):
+        """Object `index`'s fitted mesh, or None; `relocating`, where its fit
+        was dropped (MODEL_CHECK_FAILS), the last one (last_fitted)."""
+        models = getattr(self, "fitted_models", None) or []
+        model = models[index] if index < len(models) else None
+        if model is None and relocating:
+            model = (getattr(self, "last_fitted", None) or {}).get(index)
+        return model if model is not None and getattr(model, "fitted_pose", None) is not None else None
+
+    def reseed_found(self):
+        """Start the tracker again on each part found_at_mask_box() found,
+        where it was found (ModularPipeline.reseed_object()): between steps,
+        on the pipeline's thread."""
+        requests = self.__dict__.pop("reseed_requests", None)
+        if not requests or self.pipeline is None or not hasattr(self.pipeline, "reseed_object"):
+            return
+        for index, (frame, pose) in requests.items():
+            try:
+                added = self.pipeline.reseed_object(index, frame, pose)
+                print(f"[server] object {index}: tracker started again on frame {frame.id}'s view, "
+                      f"{added} points", flush=True)
+            except Exception:
+                traceback.print_exc()
+
+    def mask_trust_replies(self, frame, count):
+        """Per object, {"similarity", "trusted", "recovered"} of its mask's box
+        on `frame` (trust_mask_boxes()), or None where not judged."""
+        state = getattr(self, "mask_trust", None)
+        kept = state[1] if state is not None and state[0] == getattr(self, "mesh_session", 0) else {}
+        out = []
+        for index in range(count):
+            entry = kept.get(index)
+            if entry is None or entry["frame"] != frame.id or entry["similarity"] is None:
+                out.append(None)
+                continue
+            out.append({"similarity": round(float(entry["similarity"]), 4), "trusted": bool(entry["trusted"]),
+                        # The mask box's volume over the sent box's, where it guides the size (guide_scale()).
+                        "scale_guide": None if entry.get("guide") is None else round(float(entry["guide"]), 3),
+                        "recovered": entry["recovered"]})
+        return out
+
     def mask_replies(self, frame, lost):
         """Per object, its tracked pixels on `frame` less the robot's
         (without_robot()), encoded (encode_mask()); None for one lost, and
@@ -8449,6 +10587,130 @@ class PoseServer:
         except Exception as exc:
             print(f"[server] no masks sent ({type(exc).__name__}: {exc})", flush=True)
             return [None] * count
+
+    def mask_box_axes(self, bboxes, lost):
+        """Per object, the axes its mask box is measured along (MASK_BOX_AXES):
+        those of its box in the reply's `bboxes` where it is not `lost`, else
+        None (min_obb()'s own); None for all with MASK_BOX_AXES off."""
+        if not MASK_BOX_AXES or not isinstance(bboxes, list):
+            return None
+        out = []
+        for index, box in enumerate(bboxes):
+            gone = lost[index] if index < len(lost) else True
+            pose = box.get("pose") if isinstance(box, dict) and not gone else None
+            try:
+                out.append(None if pose is None else np.asarray(pose, dtype=np.float64)[:3, :3])
+            except (TypeError, ValueError):
+                out.append(None)
+        return out
+
+    def mask_bboxes(self, frame, axes=None):
+        """Per object, the box of what SAM2 segments of it on `frame`, less the
+        robot's pixels (without_robot()); None where the mask has fewer than
+        MIN_BOX_POINTS pixels, all None where the frame has no masks. Sent
+        beside "bboxes", which are the init's box carried by the tracked
+        motion and so drift with it: SAM2 follows the part every frame, the
+        tracked points not always. Sent for a lost object too: SAM2 may still
+        have it.
+
+        "rect", the mask's [x0, y0, x1, y1] pixels, and "pixels" are this
+        frame's. "pose" (camera frame: the box's axes and centre), "extent" and
+        "corners", as box_in_camera() gives them, are the box of the mask's
+        depth points as an init fits one (fit_box(): the support removed, the
+        least box about them), made on "box_frame" -- not this frame's where
+        it took longer than the frames since: 35-60 ms an object on a
+        synthetic 80 x 21 x 20 mm part, 430 ms on one view of it, so it is
+        made on its own thread (mask_box_job()), the newest finished sent;
+        None until the first is. It is the box of the surface seen, so short
+        of the part along the camera's view where only its front shows.
+        `axes`: per object, the axes its box is measured along, or None for
+        min_obb()'s own (mask_box_axes(), MASK_BOX_AXES)."""
+        try:
+            h, w = frame.depth.shape[:2]
+            raw = getattr(frame, "mask", None)
+            masks = None if raw is None else as_numpy(raw)
+            if masks is not None and masks.ndim == 4 and masks.shape[1] == 1:
+                masks = masks[:, 0]
+            if masks is None or masks.ndim != 3 or masks.shape[1:] != (h, w):
+                return None
+            masks = [self.without_robot(np.asarray(mask) > 0) for mask in masks]
+        except Exception as exc:
+            print(f"[server] no mask boxes sent ({type(exc).__name__}: {exc})", flush=True)
+            return None
+        boxes = self.mask_box_job(frame, masks, axes)
+        out = []
+        for index, mask in enumerate(masks):
+            pixels = int(mask.sum())
+            if pixels < MIN_BOX_POINTS:
+                out.append(None)
+                continue
+            rows = np.flatnonzero(mask.any(1))
+            cols = np.flatnonzero(mask.any(0))
+            box = {"rect": [float(cols[0]), float(rows[0]), float(cols[-1]), float(rows[-1])],
+                   "pixels": pixels, "pose": None, "extent": None, "corners": None, "box_frame": None}
+            if boxes is not None and index < len(boxes[1]) and boxes[1][index] is not None:
+                box.update(boxes[1][index], box_frame=boxes[0])
+            out.append(box)
+        return out
+
+    def mask_box_job(self, frame, masks, axes=None):
+        """The newest finished (frame id, [box per object]) of mask_bboxes()'s
+        depth boxes, this session's, or None; and, where none is being made,
+        one started on `frame`'s `masks`, along `axes` (depth_boxes())."""
+        session = getattr(self, "mesh_session", 0)
+        job = getattr(self, "mask_box_running", None)
+        if job is not None and job[2].done():
+            self._take_mask_boxes(job)
+            self.mask_box_running = None
+        done = getattr(self, "mask_box_done", None)
+        if done is not None and done[2] != session:
+            done = self.mask_box_done = None
+        if getattr(self, "mask_box_running", None) is None:
+            try:
+                metres = frame_metres(frame)
+                K = np.asarray(frame.intrinsics, dtype=np.float64)
+            except Exception:
+                return None if done is None else done[:2]
+            if getattr(self, "mask_box_executor", None) is None:
+                self.mask_box_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mask_box")
+            self.mask_box_running = (frame.id, session,
+                                     self.mask_box_executor.submit(depth_boxes, masks, metres, K, axes))
+        return None if done is None else done[:2]
+
+    def smooth_mask_boxes(self, boxes, session):
+        """depth_boxes()'s `boxes`, each one's extent the median of its last
+        MASK_BOX_SMOOTH_BOXES, its axes put in the order and sense of the box
+        before it they lie along. One seen differently each frame, as its
+        depth's noise and edge leave it, then holds its size. Begun again for an
+        object with no box, one whose axes lie MASK_BOX_SMOOTH_MAX_DEG or more
+        off the last's (another box about the same points), and a new session."""
+        history = getattr(self, "mask_box_history", None)
+        if history is None or history[0] != session:
+            history = self.mask_box_history = (session, {})
+        kept = history[1]
+        out = []
+        for index, box in enumerate(boxes):
+            if box is None:
+                kept.pop(index, None)
+                out.append(None)
+                continue
+            T, extent = smoothed_box(kept, index, np.array(box["pose"], dtype=np.float64),
+                                     np.asarray(box["extent"], dtype=np.float64))
+            corners = (_CORNER_SIGNS * 0.5 * extent) @ T[:3, :3].T + T[:3, 3]
+            out.append({"pose": T.tolist(), "extent": extent.tolist(), "corners": corners.tolist()})
+        return out
+
+    def _take_mask_boxes(self, job):
+        """Keep a finished mask_box_job() as the newest."""
+        fid, session, future = job
+        try:
+            self.mask_box_done = (fid, self.smooth_mask_boxes(future.result(), session), session)
+        except Exception:
+            if not getattr(self, "mask_box_warned", False):
+                self.mask_box_warned = True
+                print("[server] mask boxes failed; sending them without depth boxes "
+                      "(logged once per session)", flush=True)
+                traceback.print_exc()
 
     def without_robot(self, mask):
         """`mask` less the robot's pixels on this frame (handle_track()), where
@@ -8534,6 +10796,11 @@ class PoseServer:
             "poses": np.asarray(poses, dtype=np.float64).tolist(),
             "lost": lost,
             "bboxes": bboxes,
+            # The boxes of SAM2's masks on this frame (mask_bboxes()), each
+            # tracked one's along the axes of its box in "bboxes" (MASK_BOX_AXES).
+            "mask_bboxes": self.mask_bboxes(frame, self.mask_box_axes(bboxes, lost)),
+            # Whether each mask's box is trusted on this frame (trust_mask_boxes()).
+            "mask_trust": self.mask_trust_replies(frame, len(lost)),
             "model_errors": self.model_errors,
             # Found with no click; see OBSTACLE_MIN_PX.
             "obstacles": self.obstacle_replies(frame),
@@ -8687,6 +10954,7 @@ class PoseServer:
         self.apply_deferred_gates(fid - PIPELINE_TRACK)
         frame, motions = self.step_track(meta, parts, frame_id=fid)
         self.stepped_lost[fid] = [bool(getattr(obj, "lost", False)) for obj in self.pipeline.objects]
+        self.__dict__.setdefault("stepped_points", {})[fid] = self.registered_now()
         if getattr(frame, "mask", None) is not None:
             # On the GPU, read by track_cpu while the next frame is stepped:
             # each read would wait for that frame's GPU work.
@@ -8695,6 +10963,7 @@ class PoseServer:
         for old in [k for k in pipe["cpu"] if k < fid - 2 * PIPELINE_TRACK]:
             pipe["cpu"].pop(old, None)
             self.stepped_lost.pop(old, None)
+            (getattr(self, "stepped_points", None) or {}).pop(old, None)
         return fid
 
     def pipelined_finish(self, meta, frame, motions, t0):

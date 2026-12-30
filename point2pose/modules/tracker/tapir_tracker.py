@@ -88,6 +88,14 @@ class TapirTracker(Tracker):
         self.query_features = None
         self._causal_state = None
         self._initialized = False
+        # The global index (as add_query_points() returned it) of each point
+        # the model still tracks, row for row of query_points, query_features
+        # and the causal state; retire() drops rows, never renumbers. Every
+        # point ever added keeps its index in track_once()'s output, a retired
+        # one at its last place, invisible.
+        self._ids = np.empty(0, dtype=np.int64)
+        self._num_total = 0
+        self._last_tracks = np.empty((0, 2), dtype=np.float32)
 
     def initialize(self, frame):
         """
@@ -120,6 +128,14 @@ class TapirTracker(Tracker):
             uncertainties: np.ndarray, shape (num_points, 1), [uncertainty]
             visibles: np.ndarray, shape (num_points, 1), [visible]
         """
+        n_total = self._num_total
+        tracks_all = self._last_tracks.copy()
+        uncertainty_all = np.ones(n_total, dtype=np.float32)
+        visible_all = np.zeros(n_total, dtype=bool)
+        if len(self._ids) == 0:
+            # Every point retired: nothing for the model to track.
+            return tracks_all, uncertainty_all, visible_all
+
         rgb_resize = cv2.resize(frame.rgb, (self._resize_width, self._resize_height))
         rgb_resize_pinned = torch.from_numpy(rgb_resize).pin_memory()
         rgb_resize_tensor = rgb_resize_pinned.to(self._device, non_blocking=True)
@@ -140,11 +156,46 @@ class TapirTracker(Tracker):
                 (self._img_width, self._img_height),
             ).view(-1, 2)
 
-            return (
-                tracks.float().numpy(),
-                uncertainty.cpu().float().numpy().reshape(-1),
-                visibles.cpu().numpy().reshape(-1),
-            )
+            tracks_all[self._ids] = tracks.float().numpy()
+            uncertainty_all[self._ids] = uncertainty.cpu().float().numpy().reshape(-1)
+            visible_all[self._ids] = visibles.cpu().numpy().reshape(-1)
+            self._last_tracks = tracks_all.copy()
+            return tracks_all, uncertainty_all, visible_all
+
+    def active_ids(self):
+        """The global indices of the points still tracked (not retired)."""
+        return self._ids.copy()
+
+    def retire(self, ids):
+        """Stop tracking the points of global indices `ids`, for good: their
+        rows go from the query features and the causal state (~2 MB of GPU
+        memory a point: 12 mixer blocks x 8 levels x 5120 floats), so the
+        model's time and memory go with the points still tracked. Indices are
+        kept; track_once() gives a retired point invisible. How many retired."""
+        ids = np.asarray(ids, dtype=np.int64).reshape(-1)
+        if not len(ids) or not len(self._ids):
+            return 0
+        keep = ~np.isin(self._ids, ids)
+        dropped = int((~keep).sum())
+        if not dropped:
+            return 0
+        rows = torch.as_tensor(np.flatnonzero(keep), dtype=torch.long, device=self._device)
+        self._ids = self._ids[keep]
+        self.query_points = self.query_points.index_select(0, rows)
+        qf = self.query_features
+        self.query_features = QueryFeatures(
+            lowres=tuple(t.index_select(1, rows) for t in qf.lowres),
+            hires=tuple(t.index_select(1, rows) for t in qf.hires),
+            resolutions=qf.resolutions,
+        )
+        # A new dict and tensor for each level: the initial state's levels are
+        # one dict (construct_initial_causal_state()).
+        self._causal_state = [
+            {k: (v.index_select(1, rows) if torch.is_tensor(v) and v.dim() > 1 else v)
+             for k, v in level.items()}
+            for level in self._causal_state
+        ]
+        return dropped
 
     def add_query_points(self, frame, new_points):
         """
@@ -166,8 +217,15 @@ class TapirTracker(Tracker):
         rgb_resize = cv2.resize(frame.rgb, (self._resize_width, self._resize_height))
         rgb_resize_tensor = torch.tensor(rgb_resize).to(self._device)
 
+        old_len = self._num_total
+        new_len = old_len + new_query_points.shape[0]
+        self._ids = np.concatenate([self._ids, np.arange(old_len, new_len, dtype=np.int64)])
+        self._last_tracks = np.concatenate(
+            [self._last_tracks, np.asarray(new_points, dtype=np.float32).reshape(-1, 2)]
+        )
+        self._num_total = new_len
+
         if self.query_points is None:
-            old_len = 0
             self.query_points = new_query_points
             # Initialize query features
             self.query_features = self._online_model_init(
@@ -186,7 +244,6 @@ class TapirTracker(Tracker):
                     for k, v in self._causal_state[i].items():
                         self._causal_state[i][k] = v.to(self._device)
         else:
-            old_len = self.query_points.shape[0]
             self.query_points = torch.cat((self.query_points, new_query_points), axis=0)
 
             new_qf = self._online_model_init(
@@ -200,10 +257,7 @@ class TapirTracker(Tracker):
             # expand causal state
             self._causal_state = self._expand_causal_state(new_query_points.shape[0])
 
-        # get new length
-        new_len = self.query_points.shape[0]
-
-        # indices of the newly added points
+        # global indices of the newly added points
         return np.arange(old_len, new_len)
 
     def _expand_causal_state(self, n_new: int, point_axis: int = 1):

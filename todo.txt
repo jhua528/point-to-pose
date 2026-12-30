@@ -1,10 +1,18 @@
-
 this task
 =============================================================================
+快速，简要，准确的回答我。 基于第一性原理给我解决方案。
 
 
+映射端口 windows 到 wsl2
+Restart-Service iphlpsvc
 
+netstat -ano | findstr :5555
 
+netsh interface portproxy add v4tov4 listenaddress=172.26.177.251 listenport=5555 connectaddress=127.0.0.1 connectport=5555
+
+New-NetFirewallRule -DisplayName "point2pose 5555 (ZeroTier)" -Direction Inbound -Protocol TCP -LocalPort 5555 -Action Allow -Profile Any
+
+重启WLS2  （最好用的方法）
 
 
 prompt
@@ -14,6 +22,9 @@ cd ~/workspace/point-to-pose
 
 python scripts/remote/pose_server.py -b tcp://0.0.0.0:5555 --trace-gpu-memory
 python scripts/remote/pose_server.py -b tcp://0.0.0.0:5555 --sam2-precision fp16
+
+
+python scripts/remote/pose_server.py -b tcp://0.0.0.0:5555 --sam2-precision fp16 2>&1 | tee /home/jinyi/workspace/point-to-pose/data/logs/server.log
 
 
 

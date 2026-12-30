@@ -553,3 +553,490 @@ def test_locate_fits_each_set_of_inputs_once(monkeypatch):
     assert calls[-2:] == [True, False] and kept.reused == 2
     ps._kept_quick_fits(None, model, K, [(view, None)])
     assert len(calls) == 7
+
+
+# 9. A way round ruled out holds while tracked through, and is in doubt again after a loss
+#    (LOCK_CONTINUITY_MAX_GAP_S).
+
+def bar_with_hidden_bump():
+    """A bar with a small bump under one end, and its pose on the bench with the bump in the bench:
+    the depth shows the bar alike either way round about the vertical, the bump being where it is not."""
+    v, f = box_mesh(0.20, 0.04, 0.03)
+    bv, bf = box_mesh(0.012, 0.006, 0.006)
+    bv = bv + np.array([0.07, 0.0, -0.018])
+    v, f = np.vstack([v, bv]), np.vstack([f, bf + len(v)])
+    return v, f, resting(v, np.eye(3), lift=-0.006)
+
+
+def locked_flip_server(turned_first=False):
+    """(server, model, P, T, M, v, f): the bar published at P, fitted at its own size -- where it lies, or
+    with `turned_first` turned from there by T; its binding P's way round and T, the half turn about its box
+    axis up the bench, T ruled out by the person; M, the tracker's motion that turns P by T in place. The
+    depth is the same either way round, the bump in the bench."""
+    v, f, P = bar_with_hidden_bump()
+    model = ps.ObjectModel(v, f)
+    s = stub_server([model])
+    model.fitted_pose, model.fitted_linear, model.fitted_scale = P.copy(), np.eye(3), 1.0
+    model.fitted_quality, model.fitted_measured, model.fitted_tol = "fit", True, None
+    model.fitted_id = "abcdef" + "0" * 26
+    B, c = model.box[:3, :3], model.box[:3, 3]
+    up = int(np.argmax(np.abs((P[:3, :3] @ B).T @ UP)))
+    flip = -np.ones(3)
+    flip[up] = 1.0
+    T = np.eye(4)
+    T[:3, :3] = B @ np.diag(flip) @ B.T
+    T[:3, 3] = c - T[:3, :3] @ c
+    if turned_first:
+        P = P @ T
+        model.fitted_pose = P.copy()
+    model.fitted_doubts, model.fitted_unlikely = [T], []
+    model.fitted_spin_doubt = model.fitted_ends_doubt = None
+    s.fitted_models[0] = model
+    s.still_motions[0] = np.eye(4)
+    b = s.bindings[0] = ps.Binding(model)
+    assert len(b.turns) == 2, "the half turn is a way round of its own"
+    assert b.choose(b.ids[0], "person") and b.state() == "locked"
+    return s, model, P, T, P @ T @ np.linalg.inv(P), v, f
+
+
+def scene(v, f, pose, seed):
+    depth, ids = render([(v @ pose[:3, :3].T + pose[:3, 3], f)], seed=seed)
+    return depth, ids
+
+
+def view_costs(model, depth, ids, *poses):
+    fit = ps.carried_view(model, ids == 0, depth.astype(np.float64), K)
+    return [ps.correct_carried_pose(fit, model, pose)[1] for pose in poses]
+
+
+def test_ruled_out_turn_undone_while_tracked_through():
+    """Tracked through, the tracker's half turn onto the way round the person ruled out is undone. The
+    view prefers that turn, by less than its noise: before, it was sent."""
+    s, model, P, T, M, v, f = locked_flip_server()
+    b = s.bindings[0]
+    depth, ids = scene(v, f, P, 5)
+    c_P, c_turned = view_costs(model, depth, ids, P, P @ T)
+    assert c_turned < c_P - ps.MODEL_CORRECT_MIN_GAIN and c_P - c_turned < ps.MODEL_TURN_COST_SLACK
+    for t in range(1, 4):
+        fr = frame(t, depth, [ids == 0])
+        motions = s.check_carried_meshes(M[None], fr, None)
+        s.update_bindings(motions, fr, None, None, observe=True)
+        sent = motions[0] @ model.fitted_pose
+        assert not s.model_withheld[0]
+        assert turned(sent[:3, :3], P[:3, :3]) < 5.0, f"frame {t}: the tracker's half turn sent"
+        assert s.ruled_undoing[0] == b.ids[1]
+    assert b.state() == "locked"
+    # The worker's check undoes it alike (CHECK_IN_WORKER) ...
+    found = ps.carried_check_of(model, ids == 0, depth, 1.0, K, None, None, M @ P, M @ P, np.eye(4), False,
+                                False, [(b.ids[1], b.turns[1])], True)
+    assert found["fit"] and not found["why"] and found["undone"] == b.ids[1]
+    assert turned(found["pose"][:3, :3], P[:3, :3]) < 5.0
+    # ... and with nothing ruled out sends it as tracked, as before.
+    found = ps.carried_check_of(model, ids == 0, depth, 1.0, K, None, None, M @ P, M @ P, np.eye(4), False,
+                                False, [], True)
+    assert found["undone"] is None and turned(found["pose"][:3, :3], (P @ T)[:3, :3]) < 5.0
+
+
+def test_ruled_out_turn_in_doubt_again_after_a_loss():
+    """Found again after a loss turned by the ruled-out way round, the part may really have turned so: sent
+    as tracked -- neither undone, nor held where it was for fitting the view better by the depth's noise, as
+    before -- and the way round undoing the turn is in doubt again."""
+    s, model, P, T, M, v, f = locked_flip_server(turned_first=True)
+    b = s.bindings[0]
+    depth, ids = scene(v, f, P, 5)
+    c_P, c_turned = view_costs(model, depth, ids, P, P @ T)
+    assert c_P < c_turned - ps.MODEL_CORRECT_MIN_GAIN and c_turned - c_P < ps.MODEL_TURN_COST_SLACK
+    s.pipeline.objects[0].lost = True
+    s.check_carried_meshes(np.eye(4)[None], frame(1, depth, [ids == 0]), None)
+    assert s.track_gaps[0]["lost"]
+    s.pipeline.objects[0].lost = False
+    fr = frame(2, depth, [ids == 0])
+    motions = s.check_carried_meshes(M[None], fr, None)
+    s.update_bindings(motions, fr, None, None, observe=True)
+    sent = motions[0] @ model.fitted_pose
+    assert turned(sent[:3, :3], (P @ T)[:3, :3]) < 5.0
+    assert s.ruled_undoing[0] is None and not s.holding[0]
+    assert b.state() == "ambiguous" and b.by == "reopened after tracking was lost"
+    assert model.fitted_doubts and ps.same_way(model, model.fitted_doubts[0][:3, :3], np.linalg.inv(T)[:3, :3])
+    assert not s.track_gaps[0]["lost"]
+    # The worker's check keeps the tracked pose alike; tracked through, it would hold it where it was.
+    for continuous, held in ((False, False), (True, True)):
+        found = ps.carried_check_of(model, ids == 0, depth, 1.0, K, None, None, M @ P, M @ P, np.eye(4), False,
+                                    False, [(b.ids[1], T)], continuous)
+        assert found["held_here"] == held
+        assert turned(found["pose"][:3, :3], (P if held else P @ T)[:3, :3]) < 5.0
+
+
+def test_a_long_gap_is_no_tracking_through():
+    """No frame on the part for longer than LOCK_CONTINUITY_MAX_GAP_S is as a loss."""
+    s, model, P, T, M, v, f = locked_flip_server(turned_first=True)
+    depth, ids = scene(v, f, P, 5)
+    fr = frame(1, depth, [ids == 0])
+    fr.timestamp = 100.0
+    s.check_carried_meshes(np.eye(4)[None], fr, None)
+    assert s.track_gaps[0] == {"lost": False, "time": 100.0}
+    fr = frame(2, depth, [ids == 0])
+    fr.timestamp = 100.0 + ps.LOCK_CONTINUITY_MAX_GAP_S + 1.0
+    motions = s.check_carried_meshes(M[None], fr, None)
+    sent = motions[0] @ model.fitted_pose
+    assert turned(sent[:3, :3], (P @ T)[:3, :3]) < 5.0
+    assert 0 in s.binding_reopen
+
+
+def guide_box(sent_mm, mask_mm, frames=2):
+    """guide_scale() on a part with no mesh, its box sent `sent_mm` and its
+    mask's `mask_mm` (both along the camera's axes, at its origin), on
+    `frames` frames MASK_SCALE_EVERY_S apart: (the box after, the entry)."""
+    s = stub_server([None])
+    T0 = np.eye(4)
+    s.boxes[0] = (T0, np.array(sent_mm, float) / 1000)
+    entry = {"similarity": ps.box_similarity(np.array(mask_mm, float), np.array(sent_mm, float))}
+    motions = np.eye(4)[None].copy()
+    for k in range(frames):
+        frame = types.SimpleNamespace(id=k, timestamp=10.0 + k * (ps.MASK_SCALE_EVERY_S + 1))
+        s.guide_scale(0, entry, motions, frame, None, np.eye(4), np.array(mask_mm, float) / 1000, T0, s.boxes[0])
+    return s.boxes[0], entry
+
+
+def test_side_similarities():
+    np.testing.assert_allclose(ps.side_similarities([0.060, 0.300, 0.011], [0.120, 0.011, 0.060]),
+                               [1.0, 1.0, 0.4])
+    assert not ps.side_similarities([0.0, 0.1, 0.1], [0.1, 0.1, 0.1]).any()
+
+
+def test_mask_box_guides_size_with_two_sides_alike():
+    """Two sides alike, the third the mask's half: guided, though the volume is x0.40 (once refused at x0.5)."""
+    box, entry = guide_box([60, 300, 11], [60, 120, 11])
+    assert entry["guide"] == pytest.approx(0.4)
+    np.testing.assert_allclose(box[1] * 1000, [60, 120, 11], atol=1e-6)
+
+
+def test_mask_box_does_not_guide_size_with_one_side_alike():
+    """One side alike, the others 0.73-0.75 of it: not guided, though the volume is x1.82 (once guided)."""
+    box, entry = guide_box([60, 300, 11], [80, 300, 15])
+    assert entry.get("guide") is None
+    np.testing.assert_allclose(box[1] * 1000, [60, 300, 11], atol=1e-6)
+
+
+def box_turn(Ra, Rb):
+    """The least turn (deg) between two boxes' axes, over a box's 24 turns onto itself."""
+    return min(turned(Ra, Rb @ M) for M in ps._BOX_TURNS)
+
+
+def test_mask_box_along_fixed_axes():
+    """A tester standing on an edge: min_obb() boxes it across the faces seen, 20+ deg off; along the axes of
+    the box sent (MASK_BOX_AXES), 1 deg off them, it is boxed along them, its cross-section the part's."""
+    v, f = TESTER
+    true_v = v * TESTER_K
+    T = resting(true_v, rot([0, 0, 1], 40) @ rot([0, 1, 0], 45))
+    depth, ids = render([(true_v @ T[:3, :3].T + T[:3, 3], f)])
+    metres = depth.astype(np.float64)
+    T_free, _, _ = ps.mask_depth_box(ids == 0, metres, K)
+    assert box_turn(T[:3, :3], T_free[:3, :3]) > 20.0       # what the fixed axes are for
+    axes = T[:3, :3] @ rot([1, 1, 0], 1.0)
+    T_box, extent, _ = ps.mask_depth_box(ids == 0, metres, K, axes)
+    np.testing.assert_allclose(T_box[:3, :3], ps.fixed_axes(axes), atol=1e-9)
+    along = np.ptp(true_v, 0)                                # the mesh's axes are its box's
+    assert np.all(np.abs(extent[:2] - along[:2]) < 0.012)   # its cross-section within 12 mm
+    assert 0.6 * along[2] < extent[2] <= along[2] + 0.005   # its length as far as it is seen
+
+
+def test_fixed_axes():
+    R = rot([1, 2, 3], 40)
+    np.testing.assert_allclose(ps.fixed_axes(R), R, atol=1e-12)
+    np.testing.assert_allclose(ps.fixed_axes(1.01 * R), R, atol=1e-9)          # made a rotation
+    assert np.linalg.det(ps.fixed_axes(R @ np.diag([1, 1, -1]))) > 0           # a reflected box's axes
+    for bad in (None, np.zeros((3, 3)), np.full((3, 3), np.nan), np.eye(2)):
+        assert ps.fixed_axes(bad) is None
+
+
+def test_mask_box_axes():
+    """The reply's mask boxes: each tracked part's along its box in "bboxes"; a lost one's, or one with no box,
+    its own; all their own with MASK_BOX_AXES off."""
+    s = stub_server([None, None, None])
+    R = rot([0, 0, 1], 30)
+    pose = np.eye(4)
+    pose[:3, :3] = R
+    bboxes = [{"pose": pose.tolist()}, {"pose": pose.tolist()}, None]
+    axes = s.mask_box_axes(bboxes, [False, True, False])
+    np.testing.assert_allclose(axes[0], R)
+    assert axes[1] is None and axes[2] is None
+    old = ps.MASK_BOX_AXES
+    try:
+        ps.MASK_BOX_AXES = False
+        assert s.mask_box_axes(bboxes, [False, False, False]) is None
+    finally:
+        ps.MASK_BOX_AXES = old
+
+
+def test_centre_on_seen_axes():
+    """Moved along the axes the mask box spans within MASK_CORRECT_SEEN_SHARE either way, kept along the rest."""
+    T_ref = np.eye(4)
+    T_ref[:3, :3] = rot([0, 0, 1], 90)                       # its axis 0 is the camera's y
+    T_box = np.eye(4)
+    T_box[:3, :3] = T_ref[:3, :3]
+    T_box[:3, 3] = [0.01, 0.02, 0.03]                        # along its axes: 0.02, -0.01, 0.03
+    out, spans = ps.centre_on_seen_axes(T_ref, [0.1, 0.05, 0.02], T_box, [0.095, 0.03, 0.03])
+    assert spans.tolist() == [True, False, False]            # 0.95; 0.6 (an end hidden); 1.5 (past the part)
+    np.testing.assert_allclose(out[:3, 3], [0.0, 0.02, 0.0], atol=1e-12)
+    np.testing.assert_allclose(out[:3, :3], T_box[:3, :3])
+
+
+def test_mask_box_correction_does_not_move_box_off():
+    """A tester standing on an edge, no mesh, its box sent 8 mm off: corrected to its mask's box only along the
+    axes the box spans end to end, it ends no farther off (the mask box's own centre: 13 mm off, its length seen
+    168 of 194 mm)."""
+    v, f = TESTER
+    true_v = v * TESTER_K
+    T = resting(true_v, rot([0, 0, 1], 40) @ rot([0, 1, 0], 45))
+    s = stub_server([None])
+    s.objects_lost = lambda fr: [False]
+    T0 = T.copy()
+    T0[:3, :3] = T[:3, :3] @ rot([1, 1, 0], 1.0)
+    T0[:3, 3] = T[:3, 3] + [0.008, 0.0, 0.0]
+    s.boxes[0] = (T0, np.ptp(true_v, 0))
+    depth, ids = render([(true_v @ T[:3, :3].T + T[:3, 3], f)])
+    fr = frame(0, depth, [ids == 0])
+    fr.timestamp = 100.0
+    motions = s.trust_mask_boxes(np.eye(4)[None], fr, None)
+    entry = s.mask_trust[1][0]
+    assert entry["trusted"] and entry["recovered"] == "corrected"
+    sent = motions[0] @ T0
+    assert turned(sent[:3, :3], T0[:3, :3]) < 0.01           # its axes kept (MASK_BOX_AXES)
+    assert np.linalg.norm(sent[:3, 3] - T[:3, 3]) <= 0.0085
+
+
+def drawn_out_rescale(v, f, k, R_body, factor=1.6, frames=4):
+    """A part (mesh v, f; the part k times it) lying at R_body, its mesh fitted on the init, then drawn out
+    `factor` times along its length about its box's centre (as a live run's sample was, 207 -> 310 mm) and
+    tracked still: (its length after the rescales, the part's), m."""
+    true_v = v * k
+    T = resting(true_v, R_body, a=0.0, b=0.02)
+    P = true_v @ T[:3, :3].T + T[:3, 3]
+    s = stub_server([ps.ObjectModel(v, f)])
+    s.objects_lost = lambda fr: [False]
+    depth, ids = render([(P, f)])
+    init_fit(s, 0, depth, ids == 0)
+    m = s.fitted_models[0]
+    sc = ps.fitted_axis_scale(m).copy()
+    j = int(np.argmax(sc * m.extent))
+    B, c = m.box[:3, :3], m.box[:3, 3]
+    centre = m.fitted_pose[:3, :3] @ (np.asarray(m.fitted_linear) @ c) + m.fitted_pose[:3, 3]
+    sc[j] *= factor
+    m.fitted_linear, m.fitted_scale = (B * sc) @ B.T, ps._overall(sc)
+    m.fitted_pose = m.fitted_pose.copy()
+    m.fitted_pose[:3, 3] = centre - m.fitted_pose[:3, :3] @ (m.fitted_linear @ c)
+    s.boxes[0] = ps.fitted_box(m)
+    for t in range(1, frames + 1):
+        depth, ids = render([(P, f)], seed=t)
+        fr = frame(t, depth, [ids == 0])
+        fr.timestamp = 100.0 + 2.0 * t
+        s.trust_mask_boxes(np.eye(4)[None], fr, None)
+    after = ps.fitted_axis_scale(s.fitted_models[0]) * m.extent
+    return after[j], float(np.ptp(true_v, 0).max())
+
+
+def test_rescale_takes_mask_length_of_drawn_out_tester():
+    """Its mask box 170 of its 194 mm (its ends come down to the bench, cut with it): from 298 mm back to within
+    5 % of the part, started past the mask box's length (MASK_SCALE_MEASURED_SLACK); kept at 298 before."""
+    length, true = drawn_out_rescale(*TESTER, TESTER_K, rot([0, 0, 1], 30))
+    assert abs(length / true - 1) < 0.05
+
+
+def test_rescale_takes_mask_length_of_drawn_out_block():
+    """A flat-ended block, its mask box its length: back from 281 mm to within 3 % of its 180, not grown past
+    it to the most the polish may (MASK_SCALE_MEASURED_SLACK); kept at 281 before."""
+    length, true = drawn_out_rescale(*box_mesh(0.016, 0.016, 0.075), 2.4, rot([0, 0, 1], 30))
+    assert abs(length / true - 1) < 0.03
+
+
+def rendered_tester_view():
+    v, f = TESTER
+    true_v = v * TESTER_K
+    T = resting(true_v, rot([0, 0, 1], 30))
+    depth, ids = render([(true_v @ T[:3, :3].T + T[:3, 3], f)])
+    model = ps.ObjectModel(v, f)
+    return model, true_v, ps.observe(ids == 0, depth.astype(np.float64), K)
+
+
+# A live run's tester, remembered from one wrong fit (17 x 7 x 3 mm) and a rescale of it, as its mesh's scales.
+TINY_TESTER_MM = np.array([14.9, 6.0, 2.6])
+
+
+def test_remembered_size_does_not_cut_view():
+    """A remembered shape a third of the part's no longer cuts the view to its size (OBS_CUT_BY_VIEW_ONLY): the
+    mesh is fitted on all its points, at the part's size; cut, 138 of 2185 were left, fitted 107 mm long."""
+    model, true_v, view = rendered_tester_view()
+    tiny = TINY_TESTER_MM / 1000 / model.extent
+    fit, reason = ps.fit_model_box(model, view, K, known_shape=tiny, scale_hint=float(ps._overall(tiny)))
+    assert fit is not None, reason
+    np.testing.assert_allclose(np.sort(fit[1]), np.sort(np.ptp(true_v, 0)), rtol=0.1)
+
+
+def test_cover_refuses_fit_of_cut_view():
+    """The view cut to a remembered size as before: the fit explains 6 % of its points, and is refused
+    (MODEL_MIN_COVER), though its fitness on the points kept is 0.96."""
+    model, _, view = rendered_tester_view()
+    tiny = TINY_TESTER_MM / 1000 / model.extent
+    old = ps.OBS_CUT_BY_VIEW_ONLY
+    try:
+        ps.OBS_CUT_BY_VIEW_ONLY = False
+        fit, reason = ps.fit_model_box(model, view, K, known_shape=tiny, scale_hint=float(ps._overall(tiny)))
+    finally:
+        ps.OBS_CUT_BY_VIEW_ONLY = old
+    assert fit is None and "of the part's depth points" in reason
+
+
+def test_model_pose_rejection_cover():
+    terms = {"fitness": 0.95, "contradiction": 0.0, "penetration": 0.0, "open_points": 500, "p95_distance": 0.001,
+             "obs_points": 500, "mesh_points": 500, "tol": 0.005}
+    assert ps.model_pose_rejection(dict(terms, cover=0.9)) == ""
+    assert "depth points" in ps.model_pose_rejection(dict(terms, cover=0.07), coarse=True)
+    assert ps.model_pose_rejection(terms) == ""                   # terms made without it: not judged on it
+
+
+def test_mesh_outline_check():
+    """The published mesh's outline against the part's mask (MODEL_OUTLINE_STEP): at the part's pose it covers
+    the mask; narrowed inside the part's points it is all on the mask, a third of the mask uncovered -- what the
+    fit's cost does not see (a live tester: 1 % outside, 34 % uncovered); turned, the mask is uncovered too."""
+    v, f = TESTER
+    model = ps.ObjectModel(v, f)
+    B = model.box[:3, :3]
+    L = B @ np.diag([2.0, 2.5, 2.8]) @ B.T
+    T = resting(v @ L.T, rot([0, 0, 1], 30))                 # standing on an end
+    depth, ids = render([((v @ L.T) @ T[:3, :3].T + T[:3, 3], f)])
+    mask = (ids == 0)[::ps.MODEL_OUTLINE_STEP, ::ps.MODEL_OUTLINE_STEP]
+    centre = T[:3, :3] @ (L @ model.box[:3, 3]) + T[:3, 3]
+
+    def about_centre(Lx, turn=np.eye(3)):
+        P = T.copy()
+        P[:3, :3] = T[:3, :3] @ turn
+        P[:3, 3] = centre - P[:3, :3] @ (Lx @ model.box[:3, 3])
+        return P
+
+    true = ps.mesh_outline_check(model, T, L, K, mask)
+    assert true["iou"] > 0.9 and true["uncovered"] < 0.03
+    narrow = B @ np.diag([1.4, 1.75, 2.8]) @ B.T
+    inside = ps.mesh_outline_check(model, about_centre(narrow), narrow, K, mask)
+    assert inside["outside"] < 0.02 and inside["uncovered"] > 0.25
+    turned = ps.mesh_outline_check(model, about_centre(L, rot(T[:3, :3].T @ (TABLE @ [1.0, 0, 0]), 25)), L, K, mask)
+    assert turned["iou"] < true["iou"] - 0.1 and turned["uncovered"] > 0.1
+    # out of sight behind the robot: neither side counts it
+    hidden = ps.mesh_outline_check(model, T, L, K, mask, exclude=mask.copy())
+    assert hidden["uncovered"] is None and hidden["iou"] == 0.0
+
+
+def test_reply_has_model_outline():
+    v, f = TESTER
+    true_v = v * TESTER_K
+    T = resting(true_v, rot([0, 0, 1], 30))
+    depth, ids = render([(true_v @ T[:3, :3].T + T[:3, 3], f)])
+    s = stub_server([ps.ObjectModel(v, f)])
+    init_fit(s, 0, depth, ids == 0)
+    outline = s.bboxes(np.eye(4)[None], frame(1, depth, [ids == 0]))[0]["model_outline"]
+    assert outline["iou"] > 0.85 and set(outline) == {"iou", "outside", "uncovered"}
+
+
+def test_outline_cost_regrows_narrowed_mesh(monkeypatch):
+    """With the outline in the fit's cost (MODEL_OUTLINE_COST), a mesh narrowed on the part's seen face -- its
+    sides behind the part's points, so "hidden" -- grows back across; without it, nothing in the cost asks it to."""
+    v, f = TESTER
+    model = ps.ObjectModel(v, f)
+    B = model.box[:3, :3]
+    s_true = np.array([2.0, 2.5, 2.8])
+    L = B @ np.diag(s_true) @ B.T
+    T = resting(v @ L.T, rot([0, 0, 1], 30))
+    depth, ids = render([((v @ L.T) @ T[:3, :3].T + T[:3, 3], f)])
+    view = ps.observe(ids == 0, depth, K)
+    R0, centre = T[:3, :3], T[:3, :3] @ (L @ model.box[:3, 3]) + T[:3, 3]
+    across = np.arange(3) != np.argmax(s_true * model.extent)
+    s0 = s_true * np.where(across, 0.8, 1.0)
+    grown = {}
+    for on in (False, True):
+        monkeypatch.setattr(ps, "MODEL_OUTLINE_COST", on)
+        fit = ps._ModelFit(model, view, K, np.random.default_rng(0))
+        t0 = centre - R0 @ (fit.linear(s0) @ model.box[:3, 3])
+        terms = fit.terms(s0, R0, t0, ps.MODEL_SAMPLES, ps.MODEL_FINE_POINTS)
+        assert ("outline" in terms) == on
+        _, _, _, s = fit.polish(s0, R0, t0, terms, free_axes=True)
+        grown[on] = (np.asarray(s) / s_true)[across]
+    assert np.all(grown[False] < 0.82)
+    assert np.all(grown[True] > 0.86)
+
+
+def tracked_tester():
+    """A stub server tracking the tester at rest, fitted on its init frame; that frame's depth and mask."""
+    v, f = TESTER
+    true_v = v * TESTER_K
+    T = resting(true_v, rot([0, 0, 1], 30))
+    depth, ids = render([(true_v @ T[:3, :3].T + T[:3, 3], f)])
+    s = stub_server([ps.ObjectModel(v, f)])
+    init_fit(s, 0, depth, ids == 0)
+    return s, depth, ids == 0, true_v, f
+
+
+def test_points_topped_up_where_few_registered():
+    """Its mesh pose checked on the part, a part registered on fewer than TOPUP_MIN_POINTS has its points
+    sampled afresh there (reseed_requests), at most once in TOPUP_EVERY_FRAMES frames; on enough, not."""
+    s, depth, mask, _, _ = tracked_tester()
+    s.registered_now = lambda: [ps.TOPUP_MIN_POINTS + 10]
+    s.check_carried_meshes(np.eye(4)[None], frame(1, depth, [mask]), None)
+    assert not getattr(s, "reseed_requests", None)
+    s.registered_now = lambda: [5]
+    s.check_carried_meshes(np.eye(4)[None], frame(2, depth, [mask]), None)
+    fr, motion = s.reseed_requests.pop(0)
+    assert fr.id == 2 and np.allclose(motion, s.still_motions[0])
+    s.check_carried_meshes(np.eye(4)[None], frame(3, depth, [mask]), None)
+    assert 0 not in s.reseed_requests
+    s.check_carried_meshes(np.eye(4)[None], frame(2 + ps.TOPUP_EVERY_FRAMES, depth, [mask]), None)
+    assert 0 in s.reseed_requests
+
+
+def test_lost_part_found_again_where_held():
+    """Lost to the tracker, the part still where it was last on it: found again by its mesh there (FOUND_MIN_IOU),
+    sent as seen and the tracker started again; moved away, not."""
+    s, depth, mask, true_v, f = tracked_tester()
+    s.pipeline.objects[0].lost = True
+    frozen = np.eye(4)
+    frozen[:3, 3] = [0.08, -0.05, 0.0]                 # where the front end froze it: off the part
+    motions = s.check_carried_meshes(frozen[None], frame(5, depth, [mask]), None)
+    assert s.hold_seen[0] == 5 and 0 in s.reseed_requests
+    assert np.linalg.norm(motions[0][:3, 3]) < 0.01     # back where it was, not where the front end left it
+    # moved 15 cm off: not where it was held
+    s2, _, _, _, _ = tracked_tester()
+    s2.pipeline.objects[0].lost = True
+    T = resting(true_v, rot([0, 0, 1], 30), a=0.15)
+    depth2, ids2 = render([(true_v @ T[:3, :3].T + T[:3, 3], f)])
+    s2.check_carried_meshes(np.eye(4)[None], frame(5, depth2, [ids2 == 0]), None)
+    assert 0 not in (getattr(s2, "hold_seen", None) or {}) and not getattr(s2, "reseed_requests", None)
+
+
+def test_session_scale_from_covering_outlines():
+    """The size a mesh is tracked at is remembered from frames its outline covers its mask (LOCATE_SESSION_MIN_IOU)
+    and looked for at when located again; poorly covering ones -- a speck fitted -- are not."""
+    s, _, _, _, _ = tracked_tester()
+    model = s.fitted_models[0]
+    model.model_id = "tester"
+    s.note_session_scale(model, {"iou": 0.4, "outside": 0.6, "uncovered": 0.0})
+    assert s.session_scale(model) is None
+    s.note_session_scale(model, {"iou": 0.85, "outside": 0.05, "uncovered": 0.1})
+    assert np.isclose(s.session_scale(model), ps._overall(ps.fitted_axis_scale(model)))
+
+
+def test_located_within_session_scale():
+    """Located again (no click) after it was tracked, a mesh is looked for at the size it was tracked at
+    (LOCATE_SESSION_SCALE_SLACK): a speck of its shape, fitting well at a fifth of it, is refused by its size."""
+    v, f = TESTER
+    big, small = v * TESTER_K, v * TESTER_K * 0.2
+    Tb = resting(big, rot([0, 0, 1], 30), a=-0.08)
+    Ts = resting(small, rot([0, 0, 1], 70), a=0.12, b=0.06)
+    depth, ids = render([(big @ Tb[:3, :3].T + Tb[:3, 3], f), (small @ Ts[:3, :3].T + Ts[:3, 3], f)])
+    model = ps.ObjectModel(v, f)
+    model.session_scale = TESTER_K
+    within = (TESTER_K / ps.LOCATE_SESSION_SCALE_SLACK, TESTER_K * ps.LOCATE_SESSION_SCALE_SLACK)
+    why = []
+    _, region, _, fit = ps.locate_with_mesh(model, [ids == 1, ids == 0], depth.astype(np.float64), K, why=why,
+                                            scales=within)
+    assert (region & (ids == 0)).sum() > 0.9 * region.sum()
+    assert within[0] <= fit[1] <= within[1]
+    assert any(which == 0 and "not" in said for which, said in why)

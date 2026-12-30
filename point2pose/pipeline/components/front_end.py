@@ -18,6 +18,10 @@ from point2pose.data_types.front_end_result import FrontEndResult
 
 
 class FrontEnd:
+    # _retire_tracks(): the visible points an object needs this frame for its
+    # long-invisible ones to be retired.
+    TRACK_RETIRE_MIN_SEEN = 10
+
     def __init__(self, cfg):
         self.cfg = cfg
         self.pipeline_cfg = cfg.pipeline.params
@@ -135,6 +139,23 @@ class FrontEnd:
             )
         )
 
+        # -------------- retiring tracks --------------
+        # TAPIR's time and GPU memory grow with every point it tracks, and it
+        # never stops tracking one: a point occluded, drifted off the part or
+        # turned away still costs. 650 points ran the tracker 1.5-2.1 s a frame
+        # (num_pips_iter 4, 2026-12-19). A point not visible on its object's
+        # mask for `track_retire_after_invisible` frames running is retired
+        # (tracker.retire()), and an object keeps `track_max_active_per_obj`
+        # at most, visible confirmed map points first, then visible ones, then
+        # the most recently seen and newest. 0 turns either off (the default).
+        self.track_retire_after_invisible = int(
+            self.pipeline_cfg.get("track_retire_after_invisible", 0)
+        )
+        self.track_max_active_per_obj = int(
+            self.pipeline_cfg.get("track_max_active_per_obj", 0)
+        )
+        self._invisible_streak = np.zeros(0, dtype=np.int64)
+
         # -------------- registration mode --------------
         # "f2f" for frame-to-frame (relative pose), "f2m" for frame-to-map (absolute pose)
         self.frame_reg_mode = self.pipeline_cfg.get("frame_reg_mode", "f2f")
@@ -180,8 +201,14 @@ class FrontEnd:
         )
         reg_min_inliers = int(self.cfg.register.params.get("min_inliers", 3))
         reg_sample_size = int(self.cfg.register.params.get("sample_size", 3))
+        # Fewest points an f2m registration is solved on. Fewer than this and
+        # at least 3: the pose is held where it was (not registered) and the
+        # object not flagged lost -- an SVD on 3-7 points swung the pose
+        # 100-500 mm a frame (2026-12-21 live log) and carried the part off.
+        # The caller tops its points up (pose_server TOPUP_MIN_POINTS).
+        self.reg_min_points = max(3, int(self.pipeline_cfg.get("reg_min_points", 3)))
         self.tentative_fallback_min_valid_points = max(
-            fallback_min_cfg, reg_min_inliers, reg_sample_size, 3
+            fallback_min_cfg, reg_min_inliers, reg_sample_size, 3, self.reg_min_points
         )
         if self.tentative_fallback_min_valid_points > fallback_min_cfg:
             print(
@@ -417,8 +444,18 @@ class FrontEnd:
                 fe_timings["extract_valid"] += time.time() - t_start
 
                 prev_pose = obj.pose.copy()
+                n_reg = min(key_points.shape[0], correspond_curr3d.shape[0])
                 # solve frame to map registration
-                if key_points.shape[0] >= 3 and correspond_curr3d.shape[0] >= 3:
+                if 3 <= n_reg < self.reg_min_points:
+                    # Too few to solve on (reg_min_points): held, not lost.
+                    print(
+                        f"[FrontEnd] Frame {frame.id} - Object {obj_id} - {n_reg} points "
+                        f"< {self.reg_min_points}; pose held, not registered."
+                    )
+                    T_c2w_est = prev_pose
+                    mean_res = -1.0
+                    stats_reg = {"inliers": np.array([]), "residuals": np.array([]), "held": True}
+                elif n_reg >= 3:
                     t_start = time.time()
 
                     T_c2w_est, stats_reg = self.register.register(
@@ -609,6 +646,15 @@ class FrontEnd:
                     elif self.frame_reg_mode == "f2m":
                         self.prev_inlier_counts[obj_id] = key_points.shape[0]
 
+        t_start = time.time()
+        retired = self._retire_tracks(track_table, objects, current_visibles)
+        fe_timings["retire"] = time.time() - t_start
+        if retired:
+            print(
+                f"[FrontEnd] Frame {frame.id} - retired {retired} tracks; "
+                f"{len(self.tracker.active_ids())} of {len(tracks)} still tracked"
+            )
+
         # Optionally save cropped pcd
         if self.save_cropped_pcd:
             t_start = time.time()
@@ -628,6 +674,61 @@ class FrontEnd:
         )
 
         return result
+
+    def _retire_tracks(self, track_table, objects, visibles):
+        """Retire tracks as the comment above track_retire_after_invisible
+        says, `visibles` this frame's, after the mask removal; how many."""
+        if not (self.track_retire_after_invisible > 0 or self.track_max_active_per_obj > 0):
+            return 0
+        if not (hasattr(self.tracker, "retire") and hasattr(self.tracker, "active_ids")):
+            return 0
+        visibles = np.asarray(visibles, dtype=bool).reshape(-1)
+        n = len(visibles)
+        if len(self._invisible_streak) < n:
+            self._invisible_streak = np.concatenate(
+                [self._invisible_streak, np.zeros(n - len(self._invisible_streak), dtype=np.int64)]
+            )
+        active = self.tracker.active_ids()
+        active = active[active < n]
+        if not len(active):
+            return 0
+        streak = self._invisible_streak
+        streak[active] = np.where(visibles[active], 0, streak[active] + 1)
+
+        retire = []
+        for obj_id in range(min(self.num_obj, len(objects))):
+            obj = objects[obj_id]
+            ids = np.asarray(track_table.obj2track_map.get(obj_id, []), dtype=np.int64)
+            ids = ids[np.isin(ids, active)]
+            if not len(ids):
+                continue
+            # Only of an object seen now: one lost or hidden whole keeps its
+            # points, TAPIR finding them again being how it comes back.
+            if (
+                self.track_retire_after_invisible > 0
+                and not getattr(obj, "lost", False)
+                and int(visibles[ids].sum()) >= self.TRACK_RETIRE_MIN_SEEN
+            ):
+                dead = streak[ids] >= self.track_retire_after_invisible
+                retire.append(ids[dead])
+                ids = ids[~dead]
+            if self.track_max_active_per_obj > 0:
+                extra = len(ids) - self.track_max_active_per_obj
+                if extra <= 0:
+                    continue
+                rows = self._map_track_ids_to_obj_rows(obj, ids)
+                obj_valid = np.asarray(getattr(obj, "valid", []), dtype=bool).reshape(-1)
+                confirmed = np.zeros(len(ids), dtype=bool)
+                ok = (rows >= 0) & (rows < len(obj_valid))
+                confirmed[ok] = obj_valid[rows[ok]]
+                seen = visibles[ids]
+                # lexsort: the last key first; least kept first.
+                order = np.lexsort((ids, -streak[ids], seen, seen & confirmed))
+                retire.append(ids[order[:extra]])
+        if not retire:
+            return 0
+        ids = np.unique(np.concatenate(retire))
+        return self.tracker.retire(ids) if len(ids) else 0
 
     def _update_results(
         self,

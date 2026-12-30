@@ -42,6 +42,10 @@ pipeline:
     # (min_inliers 3) and the jump guard (5) below, so it blocked growth on
     # frames both of those accepted.
     anchor_min_inliers: 5
+    # Fewest points an f2m registration is solved on; fewer (3 or more), the
+    # pose held, not registered, and the server tops the points up from the
+    # mask at its checked mesh pose (pose_server TOPUP_MIN_POINTS).
+    reg_min_points: 8
     anchor_min_inlier_ratio: 0.2
 
     # --- Pose jump guard (relaxed for handheld RealSense) ---
@@ -74,6 +78,13 @@ pipeline:
     # so a sparsely tracked object can grow its points back instead of being
     # stuck at the few it had (lost -> no sampling -> weak support deadlock).
     sample_stabilize_frames: 3
+
+    # TAPIR tracks every point ever sampled, its time and GPU memory (~2 MB a
+    # point) growing with them. Retire a point not visible on its object's
+    # mask for this many frames running (only while the object itself is
+    # seen), and keep at most this many per object. 0 = off.
+    track_retire_after_invisible: 8
+    track_max_active_per_obj: 150
 
 reconstructor:
   type: sdf_builder
@@ -188,7 +199,8 @@ tracker:
     # PIPs refinement iterations (upstream tapnet default: 4). Note: this key
     # was ignored before num_pips_iter was wired into TapirTracker, so all
     # earlier runs effectively used 4.
-    num_pips_iter: 1
+    # 4 with ~650 points ran the tracker 1.5-2.1 s a frame (2026-12-19).
+    num_pips_iter: 2
     device: cuda
     checkpoint_path: /home/jinyi/workspace/point-to-pose/checkpoints/tapir/causal_bootstapir_checkpoint.pt
  
@@ -233,7 +245,9 @@ tracker:
 sampler: 
   type: super_point_balanced
   params:
-    num_points: 20
+    # 20 left a small part turned fast with too few points to register on
+    # (3 points, any rotation accepted); see criterion.min_valid_pts.
+    num_points: 50
     density_per_kpx: -1
     fps_oversample_factor: 3
 
@@ -278,6 +292,17 @@ criterion:
 
     # rotation threshold criterion
     max_angle_deg: 15
+    # ...or when the whole rotation is max_total_angle_deg or more from every
+    # key frame's: a turn about the optical axis (about the vertical under a
+    # camera looking down) leaves the direction above where it was. 0 = off.
+    max_total_angle_deg: 30
+    # ...and a top-up of an object's points when fewer than min_valid_pts
+    # are registered on a frame its mask still covers min_mask_area px of,
+    # at most once every topup_min_gap_frames frames; only on frames the map
+    # may grow on (map_growth gates). 0 turns it off.
+    min_valid_pts: 20
+    min_mask_area: 100
+    topup_min_gap_frames: 3
 
     # mask area criterion
     fit_mode: convex
